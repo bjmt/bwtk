@@ -1,3 +1,54 @@
+CHANGES IN DEVELOPMENT VERSION
+------------------------------
+
+* Fixed `values` putting the nan padding on the wrong side of minus-strand
+  rows when a resized range was clipped at the start of a chromosome.
+
+* Fixed `values` reporting 0 instead of nan for positions past the end of a
+  chromosome (positions without signal are still reported as 0).
+
+* Fixed `merge` writing chromosomes in hash table order; they now follow
+  the order of the first input.
+
+* `bg2bw` and the BED reader now skip `track` and `browser` header lines.
+
+* Fixed failed runs of `bg2bw`, `adjust`, `merge`, `score` and `values`
+  leaving an empty or partial output file behind. Outputs are now only
+  created once the inputs have been checked, and are deleted on error.
+
+* BED, bedGraph and chrom.sizes lines are now split on whitespace without
+  fixed-size buffers, so chromosome and range names of any length are kept
+  whole. Coordinates must be plain non-negative integers; values like
+  "100abc" are rejected instead of being read as 100.
+
+* A two-column BED line at position 0 is now rejected, since single
+  positions are 1-based (it previously underflowed).
+
+* `values -l -r` is now an error instead of silently acting like `-l`.
+
+* `score -B` without `-b` now writes '.' in the strand column instead of a
+  NUL byte, and its error message for an unknown stat now lists `size`.
+
+* `-l` now warns when it is applied to values <= 0 (which produce -inf or
+  NaN), since this is likely unintended. Runs of NaN values are also merged
+  into single intervals now, instead of one interval per input interval or
+  per base.
+
+* `bwtk version` now prints to stdout.
+
+* Build: `make release` builds the bundled zlib and libBigWig if needed,
+  switching between `make release` and `make debug` always rebuilds,
+  editing a preset genome triggers a rebuild, and `make install` supports
+  DESTDIR and creates the bin directory. Warnings are enabled for all
+  builds, and `make WERROR=1` turns them into errors.
+
+* CI now also runs on pull requests and tags.
+
+* Internal: the value transforms, interval buffering and bigWig/bedGraph
+  output code shared by `bg2bw`, `adjust` and `merge` now live in one place
+  (previously each subcommand had its own copy, which is how the `merge -n`
+  bug fixed in 1.8.2 slipped through).
+
 CHANGES IN VERSION 1.8.2 (2026-05-07)
 --------------------------------------
 

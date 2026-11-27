@@ -986,6 +986,245 @@ test_score_negative_signal() {
 }
 
 # ---------------------------------------------------------------------------
+# Regression: 1.8.3 fixes
+# ---------------------------------------------------------------------------
+
+test_values_minus_strand_left_clip_padding() {
+  local d="$1"
+  # basic.bw: chr1 [0,100) = 1. Resizing [0,4) to 6 bp clips the start at 0,
+  # leaving 5 real bases. The missing base is upstream on '+' (first column)
+  # but downstream on '-' (last column), since '-' rows are reversed.
+  write_bed "$d/ranges.bed" "chr1 0 4 p 0 +" "chr1 0 4 m 0 -"
+  "$BWTK" values -i "$SHARED/basic.bw" -b "$d/ranges.bed" -s 6 \
+    -o "$d/out.tsv" 2>"$d/err" || return 1
+  assert_eq "plus row" "$(awk '$1=="p"' "$d/out.tsv" | cut -f2-)" \
+    "$(printf 'nan\t1\t1\t1\t1\t1')" || return 1
+  assert_eq "minus row" "$(awk '$1=="m"' "$d/out.tsv" | cut -f2-)" \
+    "$(printf '1\t1\t1\t1\t1\tnan')"
+}
+
+test_values_past_chrom_end_is_nan() {
+  local d="$1"
+  # basic.bw: chr1 is 1000 bp, [900,1000) = 10. Resizing [995,1000) to 10 bp
+  # gives [992,1002) on '+': 8 real bases, then 2 bases off the end of chr1.
+  # Those must be nan (like the clipped start), not 0 (which means "no
+  # signal"). On '-' the odd-width centre rounds the other way, giving
+  # [993,1003), and the row is reversed so the nan columns come first.
+  write_bed "$d/ranges.bed" "chr1 995 1000 p 0 +" "chr1 995 1000 m 0 -"
+  "$BWTK" values -i "$SHARED/basic.bw" -b "$d/ranges.bed" -s 10 \
+    -o "$d/out.tsv" 2>"$d/err" || return 1
+  assert_eq "plus row" "$(awk '$1=="p"' "$d/out.tsv" | cut -f2-)" \
+    "$(printf '10\t10\t10\t10\t10\t10\t10\t10\tnan\tnan')" || return 1
+  assert_eq "minus row" "$(awk '$1=="m"' "$d/out.tsv" | cut -f2-)" \
+    "$(printf 'nan\tnan\tnan\t10\t10\t10\t10\t10\t10\t10')"
+}
+
+test_values_uncovered_is_zero() {
+  local d="$1"
+  # sparse.bw has no signal in [300,310): those positions are 0, not nan.
+  write_bed "$d/ranges.bed" "chr1 300 310 r 0 +"
+  "$BWTK" values -i "$SHARED/sparse.bw" -b "$d/ranges.bed" \
+    -o "$d/out.tsv" 2>"$d/err" || return 1
+  assert_eq "row" "$(awk 'NR==2' "$d/out.tsv" | cut -f2- | tr '\t' ' ')" \
+    "0 0 0 0 0 0 0 0 0 0"
+}
+
+test_values_left_and_right_rejected() {
+  local d="$1"
+  write_bed "$d/ranges.bed" "chr1 0 100 r 0 +"
+  if "$BWTK" values -i "$SHARED/basic.bw" -b "$d/ranges.bed" -s 10 -l -r \
+      -o "$d/out.tsv" 2>"$d/err"; then
+    echo "  -l with -r should fail" >&2; return 1
+  fi
+  assert_contains "$d/err" "Use only one of -l and -r"
+}
+
+test_merge_preserves_chrom_order() {
+  local d="$1"
+  # Output chroms must follow the first input's order, not hash table order.
+  local c
+  : > "$d/cs"; : > "$d/in.bg"
+  for c in 1 2 3 4 5 6 7 8 9 10 11 12 X Y M; do
+    printf 'chr%s\t100\n' "$c" >> "$d/cs"
+    printf 'chr%s\t0\t10\t1\n' "$c" >> "$d/in.bg"
+  done
+  make_bw "$d/a.bw" "$d/cs" "$d/in.bg" || return 1
+  make_bw "$d/b.bw" "$d/cs" "$d/in.bg" || return 1
+  "$BWTK" merge -o "$d/m.bw" "$d/a.bw" "$d/b.bw" 2>"$d/err" || return 1
+  "$BWTK" chroms -i "$d/m.bw" -o "$d/m.sizes" || return 1
+  assert_eq "chrom order" "$(cut -f1 "$d/m.sizes" | tr '\n' ' ')" \
+    "$(cut -f1 "$d/cs" | tr '\n' ' ')" || return 1
+  "$BWTK" merge -B -o - "$d/a.bw" "$d/b.bw" > "$d/m.bg" 2>"$d/err" || return 1
+  assert_eq "bedGraph chrom order" "$(cut -f1 "$d/m.bg" | tr '\n' ' ')" \
+    "$(cut -f1 "$d/cs" | tr '\n' ' ')"
+}
+
+test_merge_drops_chroms_missing_from_an_input() {
+  local d="$1"
+  write_chromsizes "$d/a.sizes" "chrB 100" "chrA 100" "chrC 100"
+  write_chromsizes "$d/b.sizes" "chrC 100" "chrA 100"
+  write_bg "$d/a.bg" "chrB 0 10 1" "chrA 0 10 1" "chrC 0 10 1"
+  write_bg "$d/b.bg" "chrC 0 10 3" "chrA 0 10 3"
+  make_bw "$d/a.bw" "$d/a.sizes" "$d/a.bg" || return 1
+  make_bw "$d/b.bw" "$d/b.sizes" "$d/b.bg" || return 1
+  "$BWTK" merge -o "$d/m.bw" "$d/a.bw" "$d/b.bw" 2>"$d/err" || return 1
+  assert_contains "$d/err" "only 2 are present in all bigWigs" || return 1
+  "$BWTK" chroms -i "$d/m.bw" -o "$d/m.sizes" || return 1
+  assert_eq "chroms" "$(cut -f1 "$d/m.sizes" | tr '\n' ' ')" "chrA chrC "
+}
+
+test_bg2bw_skips_track_and_browser_lines() {
+  local d="$1"
+  write_chromsizes "$d/cs" "chr1 1000"
+  {
+    echo "browser position chr1:1-1000"
+    echo "track type=bedGraph name=test"
+    printf 'chr1\t0\t100\t5\n'
+  } > "$d/in.bg"
+  "$BWTK" bg2bw -g "$d/cs" -i "$d/in.bg" -o "$d/out.bw" 2>"$d/err" || return 1
+  assert_eq "dump" "$(dump_bw "$d/out.bw")" "$(printf 'chr1\t0\t100\t5')"
+}
+
+test_bg2bw_rejects_trailing_garbage() {
+  local d="$1"
+  write_chromsizes "$d/cs" "chr1 1000"
+  write_bg "$d/in.bg" "chr1 0 100abc 5"
+  if "$BWTK" bg2bw -g "$d/cs" -i "$d/in.bg" -o "$d/out.bw" 2>"$d/err"; then
+    echo "  malformed coordinate accepted" >&2; return 1
+  fi
+  assert_contains "$d/err" "Malformed bedGraph data on line 1"
+}
+
+test_bg2bw_long_chrom_name_roundtrip() {
+  local d="$1"
+  # Names longer than the old 1024-byte buffers must be kept whole, not
+  # truncated or split into the next column.
+  local long_name; long_name=$(python3 -c "print('C'*2000, end='')")
+  printf '%s\t1000\n' "$long_name" > "$d/cs"
+  printf '%s\t0\t100\t5\n' "$long_name" > "$d/in.bg"
+  "$BWTK" bg2bw -g "$d/cs" -i "$d/in.bg" -o "$d/out.bw" 2>"$d/err" || return 1
+  assert_eq "dump" "$(dump_bw "$d/out.bw")" "$(printf '%s\t0\t100\t5' "$long_name")"
+}
+
+test_bed_long_name_kept_whole() {
+  local d="$1"
+  local long_name; long_name=$(python3 -c "print('A'*4096, end='')")
+  printf 'chr1\t0\t100\t%s\t0\t+\n' "$long_name" > "$d/in.bed"
+  "$BWTK" score -i "$SHARED/basic.bw" -b "$d/in.bed" -o "$d/out.tsv" 2>"$d/err" || return 1
+  assert_eq "name" "$(awk 'NR==2{print $1}' "$d/out.tsv")" "$long_name"
+}
+
+test_bed_single_position() {
+  local d="$1"
+  # A two-column line is a single 1-based position: "chr1 150" is [149,150).
+  printf 'chr1\t150\n' > "$d/ok.bed"
+  "$BWTK" score -i "$SHARED/basic.bw" -b "$d/ok.bed" -o "$d/out.tsv" 2>"$d/err" || return 1
+  assert_eq "name" "$(awk 'NR==2{print $1}' "$d/out.tsv")" "chr1:149-150" || return 1
+  assert_eq "sum" "$(awk 'NR==2{print $4}' "$d/out.tsv")" "2" || return 1
+  # Position 0 does not exist in 1-based coordinates.
+  printf 'chr1\t0\n' > "$d/bad.bed"
+  if "$BWTK" score -i "$SHARED/basic.bw" -b "$d/bad.bed" -o "$d/out2.tsv" 2>"$d/err2"; then
+    echo "  position 0 accepted" >&2; return 1
+  fi
+  assert_contains "$d/err2" "1-based"
+}
+
+test_bed_track_line_skipped() {
+  local d="$1"
+  { echo "track name=x"; printf 'chr1\t0\t100\tr1\n'; } > "$d/in.bed"
+  "$BWTK" score -i "$SHARED/basic.bw" -b "$d/in.bed" -o "$d/out.tsv" 2>"$d/err" || return 1
+  assert_eq "rows" "$(wc -l < "$d/out.tsv" | tr -d ' ')" "2"
+}
+
+test_no_output_left_bg2bw_missing_input() {
+  local d="$1"
+  write_chromsizes "$d/cs" "chr1 1000"
+  "$BWTK" bg2bw -o "$d/out.bw" -g "$d/cs" -i "$d/missing.bg" 2>"$d/err" && return 1
+  [ ! -e "$d/out.bw" ] || { echo "  out.bw was left behind" >&2; return 1; }
+}
+
+test_no_output_left_bg2bw_bad_chromsizes() {
+  local d="$1"
+  printf 'chr1\tabc\n' > "$d/cs"
+  write_bg "$d/in.bg" "chr1 0 100 5"
+  "$BWTK" bg2bw -o "$d/out.bw" -g "$d/cs" -i "$d/in.bg" 2>"$d/err" && return 1
+  assert_contains "$d/err" "Invalid chromosome size" || return 1
+  [ ! -e "$d/out.bw" ] || { echo "  out.bw was left behind" >&2; return 1; }
+}
+
+test_no_output_left_adjust_bad_range() {
+  local d="$1"
+  "$BWTK" adjust -i "$SHARED/basic.bw" -r chrZ:1-10 -o "$d/out.bw" 2>"$d/err" && return 1
+  [ ! -e "$d/out.bw" ] || { echo "  out.bw was left behind" >&2; return 1; }
+  "$BWTK" adjust -B -i "$SHARED/basic.bw" -r chrZ:1-10 -o "$d/out.bg.gz" 2>"$d/err" && return 1
+  [ ! -e "$d/out.bg.gz" ] || { echo "  out.bg.gz was left behind" >&2; return 1; }
+}
+
+test_no_output_left_merge_bad_input() {
+  local d="$1"
+  echo "not a bigwig" > "$d/fake.bw"
+  "$BWTK" merge -o "$d/out.bw" "$SHARED/merge_a.bw" "$d/fake.bw" 2>"$d/err" && return 1
+  [ ! -e "$d/out.bw" ] || { echo "  out.bw was left behind" >&2; return 1; }
+}
+
+test_no_output_left_score_bad_bed() {
+  local d="$1"
+  printf 'chr1\tx\ty\n' > "$d/bad.bed"
+  "$BWTK" score -i "$SHARED/basic.bw" -b "$d/bad.bed" -o "$d/out.tsv" 2>"$d/err" && return 1
+  [ ! -e "$d/out.tsv" ] || { echo "  out.tsv was left behind" >&2; return 1; }
+}
+
+test_log10_nonpositive_warns() {
+  local d="$1"
+  write_chromsizes "$d/cs" "chr1 1000"
+  write_bg "$d/in.bg" "chr1 0 100 0" "chr1 100 200 5"
+  "$BWTK" bg2bw -l -g "$d/cs" -i "$d/in.bg" -o "$d/out.bw" 2>"$d/err" || return 1
+  assert_contains "$d/err" "log10 was applied to 1 value(s) <= 0" || return 1
+  # A pseudocount avoids it.
+  "$BWTK" bg2bw -l -a 1 -g "$d/cs" -i "$d/in.bg" -o "$d/out2.bw" 2>"$d/err2" || return 1
+  assert_not_contains "$d/err2" "log10"
+}
+
+test_nan_runs_are_merged() {
+  local d="$1"
+  # log10 of negative values gives NaN. Adjacent NaN intervals must collapse
+  # into one, even though NaN != NaN.
+  write_chromsizes "$d/cs" "chr1 1000"
+  write_bg "$d/in.bg" "chr1 0 100 -1" "chr1 100 200 -2" "chr1 200 300 -3"
+  make_bw "$d/in.bw" "$d/cs" "$d/in.bg" || return 1
+  "$BWTK" adjust -l -B -i "$d/in.bw" -o - > "$d/out.bg" 2>"$d/err" || return 1
+  assert_eq "rows" "$(wc -l < "$d/out.bg" | tr -d ' ')" "1" || return 1
+  assert_eq "range" "$(cut -f1-3 "$d/out.bg")" "$(printf 'chr1\t0\t300')"
+}
+
+test_score_B_whole_chroms_strand_dot() {
+  local d="$1"
+  # Without -b, each chromosome is one range and its strand column is '.'.
+  "$BWTK" score -B sum -i "$SHARED/multi.bw" -o "$d/out.bed" 2>"$d/err" || return 1
+  assert_eq "strands" "$(cut -f6 "$d/out.bed" | tr '\n' ' ')" ". . "
+}
+
+test_score_B_unknown_stat_lists_size() {
+  local d="$1"
+  "$BWTK" score -B bogus -i "$SHARED/basic.bw" -o "$d/out.tsv" 2>"$d/err" && return 1
+  assert_contains "$d/err" "size, covered, sum"
+}
+
+test_score_B_size() {
+  local d="$1"
+  write_bed "$d/in.bed" "chr1 100 350 r1 0 -"
+  "$BWTK" score -B size -i "$SHARED/basic.bw" -b "$d/in.bed" -o "$d/out.bed" 2>"$d/err" || return 1
+  assert_eq "row" "$(cat "$d/out.bed")" "$(printf 'chr1\t100\t350\tr1\t250\t-')"
+}
+
+test_version_to_stdout() {
+  local d="$1"
+  local v; v=$("$BWTK" version 2>/dev/null)
+  case "$v" in v[0-9]*) return 0 ;; esac
+  echo "  version not on stdout: '$v'" >&2; return 1
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1061,6 +1300,29 @@ for t in \
   merge_mean_three_inputs \
   merge_step_binning \
   score_negative_signal \
+  values_minus_strand_left_clip_padding \
+  values_past_chrom_end_is_nan \
+  values_uncovered_is_zero \
+  values_left_and_right_rejected \
+  merge_preserves_chrom_order \
+  merge_drops_chroms_missing_from_an_input \
+  bg2bw_skips_track_and_browser_lines \
+  bg2bw_rejects_trailing_garbage \
+  bg2bw_long_chrom_name_roundtrip \
+  bed_long_name_kept_whole \
+  bed_single_position \
+  bed_track_line_skipped \
+  no_output_left_bg2bw_missing_input \
+  no_output_left_bg2bw_bad_chromsizes \
+  no_output_left_adjust_bad_range \
+  no_output_left_merge_bad_input \
+  no_output_left_score_bad_bed \
+  log10_nonpositive_warns \
+  nan_runs_are_merged \
+  score_B_whole_chroms_strand_dot \
+  score_B_unknown_stat_lists_size \
+  score_B_size \
+  version_to_stdout \
 ; do
   run_test "$t"
 done

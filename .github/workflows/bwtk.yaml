@@ -1,41 +1,50 @@
 name: bwtk-build
-on: push
+on:
+  push:
+  pull_request:
+
+# Pull requests and tags always run. Other pushes only run when the commit
+# message contains 'build_me'.
 
 jobs:
   macos:
     runs-on: macos-latest
-    if: contains(github.event.head_commit.message, 'build_me')
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build_me')
     steps:
       - name: clone
         uses: actions/checkout@v4
       - name: build
-        run: make libz libBigWig && make release
-      - name: smoke
+        run: make release WERROR=1
+      - name: sanity check
         run: ./bwtk version
       - name: test
-        run: cd test && bash test_suite.sh
+        run: make test
   ubuntu:
     strategy:
       matrix:
-        cc: [gcc, clang]
+        include:
+          - cc: gcc
+            werror: ""
+          - cc: clang
+            werror: "1"
     runs-on: ubuntu-latest
-    if: contains(github.event.head_commit.message, 'build_me')
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build_me')
     steps:
       - name: clone
         uses: actions/checkout@v4
       - name: build
-        run: make libz libBigWig && make release CC=${{ matrix.cc }}
-      - name: smoke
+        run: make release CC=${{ matrix.cc }} WERROR=${{ matrix.werror }}
+      - name: sanity check
         run: ./bwtk version
       - name: test
-        run: cd test && bash test_suite.sh
+        run: make test
   debug:
     runs-on: ubuntu-latest
-    if: contains(github.event.head_commit.message, 'build_me')
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, 'build_me')
     steps:
       - name: clone
         uses: actions/checkout@v4
       - name: build
-        run: make libz libBigWig && make debug
+        run: make debug
       - name: test
         run: cd test && BWTK_DEBUG=1 bash test_suite.sh

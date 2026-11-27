@@ -19,6 +19,13 @@ CFLAGS +=-std=gnu99
 LDLIBS +=-lm
 PREFIX  ?=/usr/local
 BINDIR  ?=bin
+DESTDIR ?=
+
+# Warnings only apply to bwtk itself, not the vendored libraries.
+WARNINGS ?=-Wall -Wextra -Wno-sign-compare -Wno-unused-function
+ifneq ($(WERROR),)
+	WARNINGS+=-Werror
+endif
 
 ZLIBDIR ?=libs/zlib
 ZLIB :=$(ZLIBDIR)/libz.a
@@ -39,49 +46,76 @@ else
 	LDLIBS+=-lz
 endif
 
-release: CFLAGS+=-O3
-release: LDFLAGS+=-O3
+# Bundled static libraries are built on demand (zlib first).
+STATIC_LIBS :=$(if $(z_dyn),,$(ZLIB)) $(if $(bw_dyn),,$(LIBBW))
+
+# Build mode is picked at parse time from the goals on the command line, so
+# that the flags are known before make decides what needs rebuilding.
+ifneq ($(filter debug,$(MAKECMDGOALS)),)
+	CFLAGS+=-g3 -Og -Wdouble-promotion -fsanitize=address,undefined -fno-omit-frame-pointer
+	LDFLAGS+=-g3 -Og -fsanitize=address,undefined
+else
+	CFLAGS+=-O3
+	LDFLAGS+=-O3
+endif
+
 release: bwtk
 
-debug: CFLAGS+=-g3 -Og -Wall -Wextra -Wdouble-promotion -Wno-sign-compare \
-	-fsanitize=address,undefined -fno-omit-frame-pointer -Wno-unused-function
-debug: LDFLAGS+=-g3 -Og -fsanitize=address,undefined
 debug: bwtk
 
-libz/libz.a:
+$(ZLIB):
 	(cd $(ZLIBDIR) && ./configure --prefix=./ --static)
 	$(MAKE) -C $(ZLIBDIR)
 
-libz: libz/libz.a
+libz: $(ZLIB)
 
-libBigWig/libBigWig.a:
+$(LIBBW):
 	$(MAKE) -C $(LIBBWDIR) lib-static
 
-libBigWig: libBigWig/libBigWig.a
+libBigWig: $(LIBBW)
 
-src/bwtk.o: src/bwtk.c
-	$(CC) $(CFLAGS) -c $^ -o $@ 
+# Records the flags of the last build, and deletes the object file when they
+# change, so that switching between release and debug always rebuilds. This
+# runs at parse time because make 3.81 (macOS) has 1-second timestamps and
+# caches them, so doing it in a recipe can be missed.
+objects :=src/bwtk.o
+FLAGS_STAMP :=src/.build-flags
+BUILD_FLAGS =$(CC) $(CFLAGS) $(WARNINGS) $(LDFLAGS) $(LDLIBS)
+NON_BUILD_GOALS :=clean clean/bwtk test test-smoke install uninstall libz libBigWig
+ifneq ($(filter-out $(NON_BUILD_GOALS),$(or $(MAKECMDGOALS),release)),)
+$(shell echo '$(BUILD_FLAGS)' | cmp -s - $(FLAGS_STAMP) || { echo '$(BUILD_FLAGS)' > $(FLAGS_STAMP); rm -f $(objects); })
+endif
 
-objects:=src/bwtk.o
+SOURCES :=src/bwtk.c $(wildcard src/*.h src/chromsizes/*.c src/libBigWig/*.h)
+
+src/bwtk.o: $(SOURCES)
+	$(CC) $(CFLAGS) $(WARNINGS) -c $< -o $@
 
 clean/bwtk:
 	-rm -f bwtk
-	-rm -f src/*.o
+	-rm -f src/*.o $(FLAGS_STAMP)
 
-bwtk: src/bwtk.o
+clean: clean/bwtk
+
+bwtk: $(objects) $(STATIC_LIBS)
 	$(CC) $(LDFLAGS) $(objects) -o $@ $(LDLIBS)
 
-.PHONY: test test-smoke
-
-test: bwtk
+# The test targets use whatever bwtk was built last (release or debug), and
+# only build a release binary if there is none yet.
+test:
+	@test -x bwtk || $(MAKE) release
 	cd test && bash test_suite.sh
 
-test-smoke: bwtk
+test-smoke:
+	@test -x bwtk || $(MAKE) release
 	cd test && bash test.sh
 
-install: bwtk
-	install -p ./bwtk $(PREFIX)/$(BINDIR)
+install:
+	@test -x bwtk || $(MAKE) release
+	install -d $(DESTDIR)$(PREFIX)/$(BINDIR)
+	install -p -m 755 ./bwtk $(DESTDIR)$(PREFIX)/$(BINDIR)
 
 uninstall:
-	-rm -f $(PREFIX)/$(BINDIR)/bwtk
+	-rm -f $(DESTDIR)$(PREFIX)/$(BINDIR)/bwtk
 
+.PHONY: release debug libz libBigWig clean clean/bwtk test test-smoke install uninstall

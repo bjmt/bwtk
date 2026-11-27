@@ -1,0 +1,12 @@
+# bwtk build output
+/bwtk
+*.o
+*.a
+src/.build-flags
+
+# zlib build output
+libs/zlib/configure.log
+libs/zlib/example
+libs/zlib/minigzip
+
+.DS_Store

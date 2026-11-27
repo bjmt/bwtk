@@ -29,9 +29,10 @@ bwtk mostly reimplements some of the existing functionality from the original UC
 bwtk has two dependencies: [Zlib](http://zlib.net) and [libBigWig](https://github.com/dpryan79/libBigWig). There are two way to properly link these into bwtk: build pre-bundled versions of the dependencies (in `libs/`) and statically link them into bwtk during compilation, or dynamically link bwtk with system-wide versions of the dependencies.
 
 ```sh
-# Install by statically linking the pre-bundled dependencies:
-make libz libBigWig
+# Install by statically linking the pre-bundled dependencies (these are
+# built automatically the first time):
 make release
+make install  # PREFIX=/usr/local by default, DESTDIR is also supported
 
 # Install by dynamically linking system-wide dependencies:
 make z_dyn=1 bw_dyn=1 release
