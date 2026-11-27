@@ -33,9 +33,14 @@ ZLIB :=$(ZLIBDIR)/libz.a
 LIBBWDIR ?=libs/libBigWig
 LIBBW :=$(LIBBWDIR)/libBigWig.a
 
+# The bundled libBigWig reads blocks with libdeflate (decompression only, so only those files are built).
+LIBDEFLATEDIR ?=libs/libdeflate
+LIBDEFLATE :=$(LIBDEFLATEDIR)/libdeflate.a
+LIBDEFLATE_OBJS :=$(addprefix $(LIBDEFLATEDIR)/lib/,deflate_decompress.o zlib_decompress.o adler32.o utils.o arm/cpu_features.o x86/cpu_features.o)
+
 ifeq ($(bw_dyn),)
 	CFLAGS+=-DNOCURL
-	LDLIBS+=$(LIBBW)
+	LDLIBS+=$(LIBBW) $(LIBDEFLATE)
 else
 	LDLIBS+=-lBigWig
 endif
@@ -47,7 +52,7 @@ else
 endif
 
 # Bundled static libraries are built on demand (zlib first).
-STATIC_LIBS :=$(if $(z_dyn),,$(ZLIB)) $(if $(bw_dyn),,$(LIBBW))
+STATIC_LIBS :=$(if $(z_dyn),,$(ZLIB)) $(if $(bw_dyn),,$(LIBDEFLATE) $(LIBBW))
 
 # Build mode comes from the command line goals, so flags are known before make checks timestamps.
 ifneq ($(filter debug,$(MAKECMDGOALS)),)
@@ -69,16 +74,25 @@ $(ZLIB):
 libz: $(ZLIB)
 
 # Rebuild when the vendored sources change, so a stale library is never linked.
-$(LIBBW): $(wildcard $(LIBBWDIR)/*.c $(LIBBWDIR)/*.h)
-	$(MAKE) -C $(LIBBWDIR) lib-static
+$(LIBBW): $(wildcard $(LIBBWDIR)/*.c $(LIBBWDIR)/*.h) $(LIBDEFLATEDIR)/libdeflate.h
+	$(MAKE) -C $(LIBBWDIR) lib-static INCLUDES="-I../libdeflate -DBW_USE_LIBDEFLATE"
 
 libBigWig: $(LIBBW)
+
+$(LIBDEFLATEDIR)/lib/%.o: $(LIBDEFLATEDIR)/lib/%.c $(wildcard $(LIBDEFLATEDIR)/*.h $(LIBDEFLATEDIR)/lib/*.h $(LIBDEFLATEDIR)/lib/*/*.h)
+	$(CC) -O2 -I$(LIBDEFLATEDIR) -c $< -o $@
+
+$(LIBDEFLATE): $(LIBDEFLATE_OBJS)
+	-@rm -f $@
+	$(AR) rcs $@ $(LIBDEFLATE_OBJS)
+
+libdeflate: $(LIBDEFLATE)
 
 # Delete the object when build flags change (at parse time, since make 3.81 caches 1-second mtimes).
 objects :=src/bwtk.o
 FLAGS_STAMP :=src/.build-flags
 BUILD_FLAGS =$(CC) $(CFLAGS) $(WARNINGS) $(LDFLAGS) $(LDLIBS)
-NON_BUILD_GOALS :=clean clean/bwtk test test-smoke install uninstall libz libBigWig
+NON_BUILD_GOALS :=clean clean/bwtk test test-smoke install uninstall libz libBigWig libdeflate
 ifneq ($(filter-out $(NON_BUILD_GOALS),$(or $(MAKECMDGOALS),release)),)
 $(shell echo '$(BUILD_FLAGS)' | cmp -s - $(FLAGS_STAMP) || { echo '$(BUILD_FLAGS)' > $(FLAGS_STAMP); rm -f $(objects); })
 endif
@@ -114,4 +128,4 @@ install:
 uninstall:
 	-rm -f $(DESTDIR)$(PREFIX)/$(BINDIR)/bwtk
 
-.PHONY: release debug libz libBigWig clean clean/bwtk test test-smoke install uninstall
+.PHONY: release debug libz libBigWig libdeflate clean clean/bwtk test test-smoke install uninstall

@@ -157,6 +157,12 @@ static FILE *open_text_output(const char *path, const char *cmd) {
     return f;
 }
 
+// Close a text output after an error, deleting it unless it is stdout.
+static void abort_text_output(FILE *f, const char *path) {
+    fclose(f);
+    if (strcmp(path, "-")) unlink(path);
+}
+
 // value transforms ------------------------------------------------------------
 
 // Shared by bg2bw, adjust and merge, applied as add -> multiply -> log10 -> trim -> step.
@@ -1193,42 +1199,80 @@ adjust_fail:
 // Called for each BED range on a chromosome of the bigWig; returns nonzero on error.
 typedef int (*range_fn_t)(bigWigFile_t *bw, int64_t tid, const bedItem_t *item, void *ctx);
 
-// Visit BED ranges in bigWig chromosome order, or in BED input order with keep_order. Returns the count, or -1.
-static int64_t bed_visit(bigWigFile_t *bw, bed_t *bed, const bool keep_order, range_fn_t fn, void *ctx) {
+// Open an anonymous read/write temporary file in $TMPDIR (or /tmp), or return NULL.
+static FILE *open_temp(void) {
+    const char *dir = getenv("TMPDIR");
+    if (dir == NULL || !*dir) dir = "/tmp";
+    char *path = alloc(strlen(dir) + 16);
+    sprintf(path, "%s/bwtk.XXXXXX", dir);
+    int fd = mkstemp(path);
+    if (fd != -1) unlink(path);
+    free(path);
+    return fd == -1 ? NULL : fdopen(fd, "w+");
+}
+
+// Visit BED ranges sorted (for libBigWig's block cache); keep_order writes via a temp file, then copies rows back in input order. Returns the count or -1.
+static int64_t bed_visit(bigWigFile_t *bw, bed_t *bed, const bool keep_order, range_fn_t fn, void *ctx, FILE **fout) {
+    FILE *out = *fout, *tmp = NULL;
+    off_t *row_off = NULL;
+    size_t *row_len = NULL, row_cap = 0;
+    char *row = NULL;
     int64_t n = 0;
-    if (!keep_order) {
-        for (int64_t i = 0; i < bw->cl->nKeys; i++) {
-            khint_t k = kh_get(bedHash, bed->data, bw->cl->chrom[i]);
-            if (k == kh_end(bed->data)) continue;
-            bedList_t *b = &kh_val(bed->data, k);
-            for (int j = 0; j < b->n; j++, n++) {
-                if (fn(bw, i, &b->a[j], ctx)) return -1;
-            }
-        }
-        return n;
-    }
-    typedef struct { int64_t tid; const bedItem_t *item; } slot_t;
-    slot_t *slots = alloc(sizeof(slot_t) * max(bed->n, 1));
-    for (khint_t k = kh_begin(bed->data); k != kh_end(bed->data); k++) {
-        if (!kh_exist(bed->data, k)) continue;
-        uint32_t tid = bwGetTid(bw, kh_key(bed->data, k));
-        if (tid == (uint32_t) -1) continue;
-        bedList_t *b = &kh_val(bed->data, k);
-        for (int j = 0; j < b->n; j++) {
-            slots[b->a[j].namei].tid = tid;
-            slots[b->a[j].namei].item = &b->a[j];
-        }
-    }
-    for (int64_t i = 0; i < bed->n; i++) {
-        if (!slots[i].item) continue;
-        if (fn(bw, slots[i].tid, slots[i].item, ctx)) {
-            free(slots);
+    if (keep_order) {
+        tmp = open_temp();
+        if (tmp == NULL) {
+            fprintf(stderr, "[E::bed_visit] Failed to create a temporary file: %s\n", strerror(errno));
             return -1;
         }
-        n++;
+        // Rows are found by namei; ranges on chromosomes missing from the bigWig keep offset -1.
+        row_off = alloc(sizeof(off_t) * max(bed->n, 1));
+        row_len = alloc(sizeof(size_t) * max(bed->n, 1));
+        for (int64_t i = 0; i < bed->n; i++) row_off[i] = -1;
+        *fout = tmp;
     }
-    free(slots);
+    for (int64_t i = 0; i < bw->cl->nKeys; i++) {
+        khint_t k = kh_get(bedHash, bed->data, bw->cl->chrom[i]);
+        if (k == kh_end(bed->data)) continue;
+        bedList_t *b = &kh_val(bed->data, k);
+        for (int j = 0; j < b->n; j++, n++) {
+            off_t before = keep_order ? ftello(tmp) : 0;
+            if (fn(bw, i, &b->a[j], ctx)) goto error;
+            if (keep_order) {
+                row_off[b->a[j].namei] = before;
+                row_len[b->a[j].namei] = (size_t) (ftello(tmp) - before);
+            }
+        }
+    }
+    if (!keep_order) return n;
+    *fout = out;
+    if (fflush(tmp) != 0 || ferror(tmp)) goto io_error;
+    for (int64_t i = 0; i < bed->n; i++) {
+        if (row_off[i] == -1) continue;
+        size_t len = row_len[i];
+        if (len > row_cap) {
+            free(row);
+            row_cap = len;
+            row = alloc(row_cap);
+        }
+        if (pread(fileno(tmp), row, len, row_off[i]) != (ssize_t) len) goto io_error;
+        if (fwrite(row, 1, len, out) != len) goto io_error;
+    }
+    free(row);
+    free(row_off);
+    free(row_len);
+    fclose(tmp);
     return n;
+io_error:
+    fprintf(stderr, "[E::bed_visit] Failed to reorder rows through a temporary file: %s\n", strerror(errno));
+error:
+    if (keep_order) {
+        *fout = out;
+        free(row);
+        free(row_off);
+        free(row_len);
+        fclose(tmp);
+    }
+    return -1;
 }
 
 // score ----------------------------------------------------------------------
@@ -1384,8 +1428,11 @@ static int score(int argc, char **argv) {
     }
 
     score_ctx_t ctx = { fout, bed, bedStat };
-    int64_t nranges = bed_visit(bw, bed, keep_order, score_range, &ctx);
-    if (nranges < 0) return EXIT_FAILURE;
+    int64_t nranges = bed_visit(bw, bed, keep_order, score_range, &ctx, &ctx.fout);
+    if (nranges < 0) {
+        abort_text_output(fout, outfn);
+        return EXIT_FAILURE;
+    }
     if (!nranges) {
         fprintf(stderr, "[E::score] Found zero valid BED ranges in bigWig\n");
         return EXIT_FAILURE;
@@ -1564,8 +1611,11 @@ static int values(int argc, char **argv) {
         fout, bed, alloc(sizeof(float) * max(bed->size, 1)),
         alloc((size_t) bed->size * (VALUE_CELL_MAX - 1) + 2)
     };
-    int64_t nranges = bed_visit(bw, bed, keep_order, values_range, &ctx);
-    if (nranges < 0) return EXIT_FAILURE;
+    int64_t nranges = bed_visit(bw, bed, keep_order, values_range, &ctx, &ctx.fout);
+    if (nranges < 0) {
+        abort_text_output(fout, outfn);
+        return EXIT_FAILURE;
+    }
     free(ctx.row);
     free(ctx.line);
     if (!nranges) {

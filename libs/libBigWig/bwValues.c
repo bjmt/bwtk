@@ -5,6 +5,9 @@
 #include <string.h>
 #include <zlib.h>
 #include <errno.h>
+#ifdef BW_USE_LIBDEFLATE
+#include "libdeflate.h"
+#endif
 
 static uint32_t roundup(uint32_t v) {
     v--;
@@ -398,6 +401,9 @@ struct bwBlockCache_t {
     uint64_t tick;
     void *compBuf;
     uint64_t compSz;
+#ifdef BW_USE_LIBDEFLATE
+    struct libdeflate_decompressor *d;
+#endif
 };
 
 void bwDestroyBlockCache(bigWigFile_t *fp) {
@@ -405,6 +411,9 @@ void bwDestroyBlockCache(bigWigFile_t *fp) {
     if(!fp->blockCache) return;
     for(i=0; i<BW_BLOCK_CACHE_SIZE; i++) free(fp->blockCache->buf[i]);
     free(fp->blockCache->compBuf);
+#ifdef BW_USE_LIBDEFLATE
+    if(fp->blockCache->d) libdeflate_free_decompressor(fp->blockCache->d);
+#endif
     free(fp->blockCache);
     fp->blockCache = NULL;
 }
@@ -412,13 +421,17 @@ void bwDestroyBlockCache(bigWigFile_t *fp) {
 //Returns the decompressed block at offset (owned by the cache) and sets *len, or NULL on error
 static void *bwGetBlock(bigWigFile_t *fp, uint64_t offset, uint64_t size, uLongf *len) {
     struct bwBlockCache_t *c = fp->blockCache;
-    int i, slot = 0, rv;
+    int i, slot = 0;
     uLongf bufSize = fp->hdr->bufSize, cap;
 
     if(!c) {
         c = calloc(1, sizeof(struct bwBlockCache_t));
         if(!c) return NULL;
         fp->blockCache = c;
+#ifdef BW_USE_LIBDEFLATE
+        c->d = libdeflate_alloc_decompressor();
+        if(!c->d) return NULL;
+#endif
     }
     c->tick++;
     for(i=0; i<BW_BLOCK_CACHE_SIZE; i++) {
@@ -446,8 +459,15 @@ static void *bwGetBlock(bigWigFile_t *fp, uint64_t offset, uint64_t size, uLongf
         }
         if(!c->compBuf) goto error;
         if(bwRead(c->compBuf, size, 1, fp) != 1) goto error;
-        rv = uncompress(c->buf[slot], &cap, c->compBuf, size);
-        if(rv != Z_OK) goto error;
+#ifdef BW_USE_LIBDEFLATE
+        {
+            size_t got;
+            if(libdeflate_zlib_decompress(c->d, c->compBuf, size, c->buf[slot], cap, &got) != LIBDEFLATE_SUCCESS) goto error;
+            cap = got;
+        }
+#else
+        if(uncompress(c->buf[slot], &cap, c->compBuf, size) != Z_OK) goto error;
+#endif
     } else {
         if(bwRead(c->buf[slot], size, 1, fp) != 1) goto error;
     }
@@ -464,13 +484,39 @@ error:
     return NULL;
 }
 
+//Bytes per item for each block type (1: bedGraph, 2: variable step, 3: fixed step)
+static const uint32_t bwItemSize[4] = {0, 12, 8, 4};
+
+//Index of the first item that can overlap ostart, since items in a block are sorted and don't overlap
+static uint32_t bwFirstItem(const bwDataHeader_t *hdr, const uint32_t *p, uint32_t ostart) {
+    uint32_t lo = 0, hi = hdr->nItems, mid, w = bwItemSize[hdr->type] / 4;
+    uint64_t first;
+
+    if(hdr->type == 3) {
+        if(!hdr->step || (uint64_t) ostart < (uint64_t) hdr->start + hdr->span) return 0;
+        first = ((uint64_t) ostart - hdr->start - hdr->span) / hdr->step + 1;
+        return first < hdr->nItems ? (uint32_t) first : hdr->nItems;
+    }
+    while(lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if(p[mid * w] < ostart) lo = mid + 1;
+        else hi = mid;
+    }
+    //The item before may still end after ostart
+    if(lo > 0) {
+        uint64_t end = hdr->type == 1 ? p[(lo - 1) * w + 1] : (uint64_t) p[(lo - 1) * w] + hdr->span;
+        if(end > ostart) lo--;
+    }
+    return lo;
+}
+
 //Returns NULL on error
 bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOverlapBlock_t *o, uint32_t tid, uint32_t ostart, uint32_t oend) {
     uint64_t i;
-    uint16_t j;
+    uint32_t j;
     uLongf len;
     void *buf;
-    uint32_t start = 0, end , *p;
+    uint32_t start, end, *p;
     float value;
     bwDataHeader_t hdr;
     bwOverlappingIntervals_t *output = calloc(1, sizeof(bwOverlappingIntervals_t));
@@ -483,46 +529,35 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
     for(i=0; i<o->n; i++) {
         buf = bwGetBlock(fp, o->offset[i], o->size[i], &len);
         if(!buf) goto error;
-
-        //TODO: ensure that len is large enough!
+        if(len < 24) goto error;
         bwFillDataHdr(&hdr, buf);
-
-        p = ((uint32_t*) buf);
-        p += 6;
         if(hdr.tid != tid) continue;
+        if(hdr.type < 1 || hdr.type > 3) goto error;
+        if(24 + (uint64_t) hdr.nItems * bwItemSize[hdr.type] > len) goto error;
 
-        if(hdr.type == 3) start = hdr.start - hdr.step;
-
-        //FIXME: We should ensure that len is large enough to hold nItems of the given type
-        for(j=0; j<hdr.nItems; j++) {
+        p = ((uint32_t*) buf) + 6;
+        for(j=bwFirstItem(&hdr, p, ostart); j<hdr.nItems; j++) {
             switch(hdr.type) {
             case 1:
-                start = *p;
-                p++;
-                end = *p;
-                p++;
-                value = *((float *)p);
-                p++;
+                start = p[3 * j];
+                end = p[3 * j + 1];
+                value = ((float *) p)[3 * j + 2];
                 break;
             case 2:
-                start = *p;
-                p++;
+                start = p[2 * j];
                 end = start + hdr.span;
-                value = *((float *)p);
-                p++;
+                value = ((float *) p)[2 * j + 1];
                 break;
-            case 3:
-                start += hdr.step;
-                end = start+hdr.span;
-                value = *((float *)p);
-                p++;
-                break;
-            default :
-                goto error;
+            default:
+                start = hdr.start + j * hdr.step;
+                end = start + hdr.span;
+                value = ((float *) p)[j];
                 break;
             }
 
-            if(end <= ostart || start >= oend) continue;
+            //Items are sorted, so nothing later can overlap either
+            if(start >= oend) break;
+            if(end <= ostart) continue;
             //Push the overlap
             if(!pushIntervals(output, start, end, value)) goto error;
         }

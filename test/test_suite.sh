@@ -1306,6 +1306,21 @@ test_values_k_keeps_bed_order() {
   assert_eq "x row" "$(awk '$1=="x"' "$d/k.tsv" | cut -f2- | tr '\t' ' ')" "7 7 7 7 7 7 7 7 7 7"
 }
 
+test_k_reorders_stdout_and_missing_chroms() {
+  local d="$1" c
+  write_bed "$d/in.bed" "chr2 0 10 x 0 +" "chrNA 0 10 n 0 +" "chr1 500 510 z 0 -" "chr1 0 10 y 0 +"
+  for c in score values; do
+    "$BWTK" $c -k -i "$SHARED/multi.bw" -b "$d/in.bed" -o - >"$d/k.tsv" 2>"$d/err" || return 1
+    assert_eq "$c -k order" "$(tail -n +2 "$d/k.tsv" | cut -f1 | tr '\n' ' ')" "x z y " || return 1
+    assert_contains "$d/err" "Found only 3/4 ranges" || return 1
+    "$BWTK" $c -i "$SHARED/multi.bw" -b "$d/in.bed" -o "$d/d.tsv" 2>/dev/null || return 1
+    assert_eq "$c same rows" "$(sort "$d/k.tsv")" "$(sort "$d/d.tsv")" || return 1
+  done
+  TMPDIR="$d/missing" "$BWTK" score -k -i "$SHARED/multi.bw" -b "$d/in.bed" -o "$d/t.tsv" 2>"$d/err" && return 1
+  assert_contains "$d/err" "temporary file" || return 1
+  [ ! -e "$d/t.tsv" ]
+}
+
 test_bg2bw_all_presets() {
   local d="$1" p
   for p in "tair10 1 30427671" "tair12 1 32637894" "hg38 1 248956422" "mm10 1 195471971" "dm6 2L 23513712"; do
@@ -1484,6 +1499,7 @@ for t in \
   adjust_normalize_N_zero_signal_fails \
   score_k_keeps_bed_order \
   values_k_keeps_bed_order \
+  k_reorders_stdout_and_missing_chroms \
   bg2bw_all_presets \
   bg2bw_unknown_preset_lists_available \
   bg2bw_chromsizes_from_bigwig \
