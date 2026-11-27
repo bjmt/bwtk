@@ -387,13 +387,89 @@ error:
     return NULL;
 }
 
+//Number of decompressed data blocks kept per file, so nearby queries don't decompress the same block again
+#define BW_BLOCK_CACHE_SIZE 16
+
+struct bwBlockCache_t {
+    uint64_t offset[BW_BLOCK_CACHE_SIZE];
+    uint64_t lastUse[BW_BLOCK_CACHE_SIZE];
+    uLongf len[BW_BLOCK_CACHE_SIZE];
+    void *buf[BW_BLOCK_CACHE_SIZE];
+    uint64_t tick;
+    void *compBuf;
+    uint64_t compSz;
+};
+
+void bwDestroyBlockCache(bigWigFile_t *fp) {
+    int i;
+    if(!fp->blockCache) return;
+    for(i=0; i<BW_BLOCK_CACHE_SIZE; i++) free(fp->blockCache->buf[i]);
+    free(fp->blockCache->compBuf);
+    free(fp->blockCache);
+    fp->blockCache = NULL;
+}
+
+//Returns the decompressed block at offset (owned by the cache) and sets *len, or NULL on error
+static void *bwGetBlock(bigWigFile_t *fp, uint64_t offset, uint64_t size, uLongf *len) {
+    struct bwBlockCache_t *c = fp->blockCache;
+    int i, slot = 0, rv;
+    uLongf bufSize = fp->hdr->bufSize, cap;
+
+    if(!c) {
+        c = calloc(1, sizeof(struct bwBlockCache_t));
+        if(!c) return NULL;
+        fp->blockCache = c;
+    }
+    c->tick++;
+    for(i=0; i<BW_BLOCK_CACHE_SIZE; i++) {
+        if(c->buf[i] && c->offset[i] == offset) {
+            c->lastUse[i] = c->tick;
+            *len = c->len[i];
+            return c->buf[i];
+        }
+        if(c->lastUse[i] < c->lastUse[slot]) slot = i;
+    }
+
+    //Uncompressed blocks are stored as is, compressed ones need room for bufSize bytes
+    cap = bufSize ? bufSize : size;
+    free(c->buf[slot]);
+    c->buf[slot] = malloc(cap ? cap : 1);
+    c->lastUse[slot] = 0;
+    if(!c->buf[slot]) return NULL;
+
+    if(bwSetPos(fp, offset)) goto error;
+    if(bufSize) {
+        if(c->compSz < size) {
+            free(c->compBuf);
+            c->compBuf = malloc(size);
+            c->compSz = c->compBuf ? size : 0;
+        }
+        if(!c->compBuf) goto error;
+        if(bwRead(c->compBuf, size, 1, fp) != 1) goto error;
+        rv = uncompress(c->buf[slot], &cap, c->compBuf, size);
+        if(rv != Z_OK) goto error;
+    } else {
+        if(bwRead(c->buf[slot], size, 1, fp) != 1) goto error;
+    }
+
+    c->offset[slot] = offset;
+    c->len[slot] = cap;
+    c->lastUse[slot] = c->tick;
+    *len = cap;
+    return c->buf[slot];
+
+error:
+    free(c->buf[slot]);
+    c->buf[slot] = NULL;
+    return NULL;
+}
+
 //Returns NULL on error
 bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOverlapBlock_t *o, uint32_t tid, uint32_t ostart, uint32_t oend) {
     uint64_t i;
     uint16_t j;
-    int compressed = 0, rv;
-    uLongf sz = fp->hdr->bufSize, tmp;
-    void *buf = NULL, *compBuf = NULL;
+    uLongf len;
+    void *buf;
     uint32_t start = 0, end , *p;
     float value;
     bwDataHeader_t hdr;
@@ -404,31 +480,11 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
     if(!o) return output;
     if(!o->n) return output;
 
-    if(sz) {
-        compressed = 1;
-        buf = malloc(sz);
-    }
-    sz = 0; //This is now the size of the compressed buffer
-
     for(i=0; i<o->n; i++) {
-        if(bwSetPos(fp, o->offset[i])) goto error;
+        buf = bwGetBlock(fp, o->offset[i], o->size[i], &len);
+        if(!buf) goto error;
 
-        if(sz < o->size[i]) {
-            compBuf = realloc(compBuf, o->size[i]);
-            sz = o->size[i];
-        }
-        if(!compBuf) goto error;
-
-        if(bwRead(compBuf, o->size[i], 1, fp) != 1) goto error;
-        if(compressed) {
-            tmp = fp->hdr->bufSize; //This gets over-written by uncompress
-            rv = uncompress(buf, (uLongf *) &tmp, compBuf, o->size[i]);
-            if(rv != Z_OK) goto error;
-        } else {
-            buf = compBuf;
-        }
-
-        //TODO: ensure that tmp is large enough!
+        //TODO: ensure that len is large enough!
         bwFillDataHdr(&hdr, buf);
 
         p = ((uint32_t*) buf);
@@ -437,7 +493,7 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
 
         if(hdr.type == 3) start = hdr.start - hdr.step;
 
-        //FIXME: We should ensure that sz is large enough to hold nItems of the given type
+        //FIXME: We should ensure that len is large enough to hold nItems of the given type
         for(j=0; j<hdr.nItems; j++) {
             switch(hdr.type) {
             case 1:
@@ -472,15 +528,11 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
         }
     }
 
-    if(compressed && buf) free(buf);
-    if(compBuf) free(compBuf);
     return output;
 
 error:
     fprintf(stderr, "[bwGetOverlappingIntervalsCore] Got an error\n");
     if(output) bwDestroyOverlappingIntervals(output);
-    if(compressed && buf) free(buf);
-    if(compBuf) free(compBuf);
     return NULL;
 }
 

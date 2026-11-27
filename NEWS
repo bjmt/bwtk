@@ -54,6 +54,13 @@ CHANGES IN DEVELOPMENT VERSION
   faster for files with long intervals (e.g. ~6x for 1 kb bins), with
   identical output. The limit of 65535 inputs is gone as well.
 
+* `score` and `values` are much faster for many nearby ranges (e.g. 100k
+  ranges went from 12 s to 1.5 s for `score`, and from 26 s to 4 s for
+  `values -s 1000`). The bundled libBigWig now keeps the last 16 data blocks
+  it decompressed instead of decompressing them again for every range, and
+  `values` only formats a number when it differs from the previous base.
+  (This doesn't help much with `-k` when the BED isn't sorted.)
+
 * Build: `make release` builds the bundled zlib and libBigWig if needed,
   switching between `make release` and `make debug` always rebuilds,
   editing a preset genome triggers a rebuild, and `make install` supports

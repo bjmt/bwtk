@@ -217,6 +217,7 @@ typedef struct {
     bwWriteBuffer_t *writeBuffer; /**<The buffer used for writing.*/
     int isWrite; /**<0: Opened for reading, 1: Opened for writing.*/
     int type; /**<0: bigWig, 1: bigBed.*/
+    struct bwBlockCache_t *blockCache; /**<Recently decompressed data blocks, used when reading.*/
 } bigWigFile_t;
 
 /*!

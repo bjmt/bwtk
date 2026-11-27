@@ -69,6 +69,12 @@ void destroyBWOverlapBlock(bwOverlapBlock_t *b);
  */
 int bwFinalize(bigWigFile_t *fp);
 
+/*!
+ * @brief Free the cache of decompressed data blocks.
+ * @param fp The file whose cache to free.
+ */
+void bwDestroyBlockCache(bigWigFile_t *fp);
+
 /// @cond SKIP
 char *bwStrdup(const char *s);
 /// @endcond

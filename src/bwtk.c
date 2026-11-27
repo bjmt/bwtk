@@ -1427,7 +1427,11 @@ typedef struct {
     FILE *fout;
     bed_t *bed;
     float *row;
+    char *line;
 } values_ctx_t;
+
+// Longest "\t%g" of a float, e.g. "\t-1.17549e-38", plus the NUL.
+#define VALUE_CELL_MAX 16
 
 static int values_range(bigWigFile_t *bw, int64_t tid, const bedItem_t *item, void *vctx) {
     values_ctx_t *c = vctx;
@@ -1456,15 +1460,28 @@ static int values_range(bigWigFile_t *bw, int64_t tid, const bedItem_t *item, vo
             row[hi - 1] = tmp;
         }
     }
-    fputs(c->bed->names[item->namei], c->fout);
+    // Values repeat across bases, so only format a cell when its bits change.
+    char cell[VALUE_CELL_MAX], *w = c->line;
+    int cell_len = 0;
+    uint32_t last_bits = 0;
     for (uint32_t h = 0; h < size; h++) {
-        if (isnan(row[h])) {
-            fputs("\tnan", c->fout);
-        } else {
-            fprintf(c->fout, "\t%g", (double) row[h]);
+        uint32_t bits;
+        memcpy(&bits, &row[h], sizeof bits);
+        if (!h || bits != last_bits) {
+            if (isnan(row[h])) {
+                memcpy(cell, "\tnan", 5);
+                cell_len = 4;
+            } else {
+                cell_len = snprintf(cell, sizeof cell, "\t%g", (double) row[h]);
+            }
+            last_bits = bits;
         }
+        memcpy(w, cell, cell_len);
+        w += cell_len;
     }
-    fputc('\n', c->fout);
+    *w++ = '\n';
+    fputs(c->bed->names[item->namei], c->fout);
+    fwrite(c->line, 1, w - c->line, c->fout);
     return 0;
 }
 
@@ -1543,10 +1560,14 @@ static int values(int argc, char **argv) {
 
     // One output row (flipped for '-' strand); NAN marks positions off the chromosome.
     // TODO: Lots of malloc()/free() in this libBigWig code, could be improved
-    values_ctx_t ctx = { fout, bed, alloc(sizeof(float) * max(bed->size, 1)) };
+    values_ctx_t ctx = {
+        fout, bed, alloc(sizeof(float) * max(bed->size, 1)),
+        alloc((size_t) bed->size * (VALUE_CELL_MAX - 1) + 2)
+    };
     int64_t nranges = bed_visit(bw, bed, keep_order, values_range, &ctx);
     if (nranges < 0) return EXIT_FAILURE;
     free(ctx.row);
+    free(ctx.line);
     if (!nranges) {
         fprintf(stderr, "[E::values] Found zero valid BED ranges in bigWig\n");
         return EXIT_FAILURE;
