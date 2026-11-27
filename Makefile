@@ -49,8 +49,7 @@ endif
 # Bundled static libraries are built on demand (zlib first).
 STATIC_LIBS :=$(if $(z_dyn),,$(ZLIB)) $(if $(bw_dyn),,$(LIBBW))
 
-# Build mode is picked at parse time from the goals on the command line, so
-# that the flags are known before make decides what needs rebuilding.
+# Build mode comes from the command line goals, so flags are known before make checks timestamps.
 ifneq ($(filter debug,$(MAKECMDGOALS)),)
 	CFLAGS+=-g3 -Og -Wdouble-promotion -fsanitize=address,undefined -fno-omit-frame-pointer
 	LDFLAGS+=-g3 -Og -fsanitize=address,undefined
@@ -69,15 +68,13 @@ $(ZLIB):
 
 libz: $(ZLIB)
 
-$(LIBBW):
+# Rebuild when the vendored sources change, so a stale library is never linked.
+$(LIBBW): $(wildcard $(LIBBWDIR)/*.c $(LIBBWDIR)/*.h)
 	$(MAKE) -C $(LIBBWDIR) lib-static
 
 libBigWig: $(LIBBW)
 
-# Records the flags of the last build, and deletes the object file when they
-# change, so that switching between release and debug always rebuilds. This
-# runs at parse time because make 3.81 (macOS) has 1-second timestamps and
-# caches them, so doing it in a recipe can be missed.
+# Delete the object when build flags change (at parse time, since make 3.81 caches 1-second mtimes).
 objects :=src/bwtk.o
 FLAGS_STAMP :=src/.build-flags
 BUILD_FLAGS =$(CC) $(CFLAGS) $(WARNINGS) $(LDFLAGS) $(LDLIBS)
@@ -100,8 +97,7 @@ clean: clean/bwtk
 bwtk: $(objects) $(STATIC_LIBS)
 	$(CC) $(LDFLAGS) $(objects) -o $@ $(LDLIBS)
 
-# The test targets use whatever bwtk was built last (release or debug), and
-# only build a release binary if there is none yet.
+# Use whichever bwtk was built last, only building a release binary if there is none.
 test:
 	@test -x bwtk || $(MAKE) release
 	cd test && bash test_suite.sh

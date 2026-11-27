@@ -44,6 +44,19 @@ CHANGES IN DEVELOPMENT VERSION
 
 * CI now also runs on pull requests and tags.
 
+* Updated the bundled libBigWig to 0.4.11 (mostly hardening against corrupt
+  or malicious files).
+
+* Writing bigWigs now uses about 85% less memory (e.g., ~200 MB down to
+  ~30 MB for a 200 Mb genome at 10 bp resolution), with no change in speed.
+  libBigWig was decompressing a whole chromosome at once while building the
+  zoom levels, and keeping every zoom level uncompressed in memory.
+
+* Fixed a libBigWig bug where the last zoom record of every 1023-record
+  block (and the very last record of each zoom level) covered only one
+  interval and had a sum of 0, slightly skewing zoomed-out views. Also
+  fixed the zoom index size field carrying over between levels.
+
 * Internal: the value transforms, interval buffering and bigWig/bedGraph
   output code shared by `bg2bw`, `adjust` and `merge` now live in one place
   (previously each subcommand had its own copy, which is how the `merge -n`

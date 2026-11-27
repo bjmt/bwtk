@@ -991,9 +991,7 @@ test_score_negative_signal() {
 
 test_values_minus_strand_left_clip_padding() {
   local d="$1"
-  # basic.bw: chr1 [0,100) = 1. Resizing [0,4) to 6 bp clips the start at 0,
-  # leaving 5 real bases. The missing base is upstream on '+' (first column)
-  # but downstream on '-' (last column), since '-' rows are reversed.
+  # [0,4) resized to 6 bp is clipped at 0: the missing base is first on '+' and last on '-'.
   write_bed "$d/ranges.bed" "chr1 0 4 p 0 +" "chr1 0 4 m 0 -"
   "$BWTK" values -i "$SHARED/basic.bw" -b "$d/ranges.bed" -s 6 \
     -o "$d/out.tsv" 2>"$d/err" || return 1
@@ -1005,11 +1003,7 @@ test_values_minus_strand_left_clip_padding() {
 
 test_values_past_chrom_end_is_nan() {
   local d="$1"
-  # basic.bw: chr1 is 1000 bp, [900,1000) = 10. Resizing [995,1000) to 10 bp
-  # gives [992,1002) on '+': 8 real bases, then 2 bases off the end of chr1.
-  # Those must be nan (like the clipped start), not 0 (which means "no
-  # signal"). On '-' the odd-width centre rounds the other way, giving
-  # [993,1003), and the row is reversed so the nan columns come first.
+  # Off-chromosome bases are nan: '+' is [992,1002), '-' is [993,1003) reversed (odd centre rounds the other way).
   write_bed "$d/ranges.bed" "chr1 995 1000 p 0 +" "chr1 995 1000 m 0 -"
   "$BWTK" values -i "$SHARED/basic.bw" -b "$d/ranges.bed" -s 10 \
     -o "$d/out.tsv" 2>"$d/err" || return 1
@@ -1097,8 +1091,7 @@ test_bg2bw_rejects_trailing_garbage() {
 
 test_bg2bw_long_chrom_name_roundtrip() {
   local d="$1"
-  # Names longer than the old 1024-byte buffers must be kept whole, not
-  # truncated or split into the next column.
+  # Names longer than the old 1024-byte buffers must be kept whole.
   local long_name; long_name=$(python3 -c "print('C'*2000, end='')")
   printf '%s\t1000\n' "$long_name" > "$d/cs"
   printf '%s\t0\t100\t5\n' "$long_name" > "$d/in.bg"
@@ -1187,8 +1180,7 @@ test_log10_nonpositive_warns() {
 
 test_nan_runs_are_merged() {
   local d="$1"
-  # log10 of negative values gives NaN. Adjacent NaN intervals must collapse
-  # into one, even though NaN != NaN.
+  # log10 of negatives gives NaN; adjacent NaN intervals must still collapse into one.
   write_chromsizes "$d/cs" "chr1 1000"
   write_bg "$d/in.bg" "chr1 0 100 -1" "chr1 100 200 -2" "chr1 200 300 -3"
   make_bw "$d/in.bw" "$d/cs" "$d/in.bg" || return 1

@@ -78,8 +78,7 @@ static bool parse_double(const char *s, double *out) {
     return true;
 }
 
-// Strict unsigned parse for coordinates: digits only, no sign, no trailing
-// characters, and the value must fit in a uint32_t.
+// Strict coordinate parse: digits only, no trailing characters, must fit in a uint32_t.
 static bool parse_u32(const char *s, uint32_t *out) {
     if (!isdigit((unsigned char) *s)) return false;
     char *end;
@@ -90,8 +89,7 @@ static bool parse_u32(const char *s, uint32_t *out) {
     return true;
 }
 
-// Score values: anything strtof() accepts, as long as nothing trails it.
-// Out-of-range values become inf or 0, which is what sscanf("%f") did.
+// Anything strtof() accepts with nothing trailing (out-of-range gives inf or 0, like sscanf did).
 static bool parse_float(const char *s, float *out) {
     char *end;
     float v = strtof(s, &end);
@@ -100,8 +98,7 @@ static bool parse_float(const char *s, float *out) {
     return true;
 }
 
-// Split a line in place on runs of whitespace. Returns the number of fields
-// found (at most max); anything past the last requested field is ignored.
+// Split a line in place on whitespace into at most max fields, returning how many were found.
 static int split_fields(char *s, char **fields, const int max) {
     int n = 0;
     while (n < max) {
@@ -118,8 +115,7 @@ static bool is_header_line(const char *first_field) {
     return strcmp(first_field, "track") == 0 || strcmp(first_field, "browser") == 0;
 }
 
-// NaN never compares equal to itself, so without this check a run of NaN
-// values would be written as one interval per input interval (or per base).
+// NaN-aware equality, so runs of NaN still collapse into one interval.
 static inline bool same_val(const float a, const float b) {
     return a == b || (isnan(a) && isnan(b));
 }
@@ -163,8 +159,7 @@ static FILE *open_text_output(const char *path, const char *cmd) {
 
 // value transforms ------------------------------------------------------------
 
-// Shared by bg2bw, adjust and merge. Applied in a fixed order:
-// add -> multiply -> log10 -> trim -> step.
+// Shared by bg2bw, adjust and merge, applied as add -> multiply -> log10 -> trim -> step.
 typedef struct {
     float add, mult, trim, step;
     bool do_log10, use_trim;
@@ -184,8 +179,7 @@ static void transform_init(transform_t *t) {
     t->mult = 1.0f;
 }
 
-// Returns 1 if opt was a transform option, 0 if it was not, and -1 if its
-// argument was invalid (the error has already been printed).
+// Returns 1 if opt was a transform option, 0 if not, and -1 on a bad argument (already reported).
 static int parse_transform_opt(transform_t *t, const int opt, const char *arg, const char *cmd) {
     double tmp;
     switch (opt) {
@@ -245,8 +239,7 @@ static void transform_report(const transform_t *t, const char *cmd) {
 
 // output ----------------------------------------------------------------------
 
-// Destination for the interval writers (bg2bw, adjust, merge): either a
-// bigWig, a gzipped bedGraph, or a plain bedGraph on stdout ('-').
+// Output for bg2bw/adjust/merge: a bigWig, a gzipped bedGraph, or a bedGraph on stdout ('-').
 typedef struct {
     const char *cmd;
     char *path;
@@ -304,8 +297,7 @@ static int output_write_header(output_t *o, char **chroms, uint32_t *lens, const
 
 static int output_close(output_t *o) {
     if (!o->bg) {
-        // bwClose() also builds the zoom levels, which is the slow part for
-        // large outputs.
+        // bwClose() also builds the zoom levels (the slow part for large outputs).
         bwClose(o->bw);
         o->bw = NULL;
     } else if (o->to_stdout) {
@@ -326,8 +318,7 @@ static int output_close(output_t *o) {
     return 0;
 }
 
-// Close the output and delete it, so that a failed run never leaves a
-// half-written file behind.
+// Close and delete the output, so a failed run never leaves a half-written file.
 static void output_abort(output_t *o) {
     if (!o->bg) {
         if (o->bw) {
@@ -345,8 +336,7 @@ static void output_abort(output_t *o) {
     }
 }
 
-// Buffered intervals waiting to be written. Consecutive intervals on the same
-// chromosome that touch and share a value are merged as they are pushed.
+// Buffered intervals; touching intervals with the same value are merged as they are pushed.
 #define RANGES_MEM      8192
 
 typedef struct {
@@ -379,8 +369,7 @@ static void ranges_free(ranges_t *r) {
 static void ranges_flush(output_t *o, ranges_t *r) {
     if (!r->n) return;
     if (!o->bg) {
-        // bwAppendIntervals() continues the previous block, so it can only be
-        // used once the current chromosome has been started with bwAddIntervals().
+        // bwAppendIntervals() is only valid once bwAddIntervals() has started the chromosome.
         if (r->times_added == 0) {
             bwAddIntervals(o->bw, (const char * const *) r->chrom, r->start, r->end, r->val, r->n);
         } else {
@@ -399,8 +388,7 @@ static void ranges_flush(output_t *o, ranges_t *r) {
     r->n = 0;
 }
 
-// The chrom pointer must stay the same for every interval on a chromosome,
-// since a change of pointer is how a new chromosome is detected.
+// A new chromosome is detected by a change of chrom pointer, so it must be stable per chromosome.
 static inline void ranges_push(output_t *o, ranges_t *r, char *chrom,
         const uint32_t start, const uint32_t end, const float val) {
     if (chrom != r->cur) {
@@ -501,8 +489,7 @@ static char *range_name(const char *chrom, const uint32_t beg, const uint32_t en
     return s;
 }
 
-// Get (or create) the range list for a chromosome. When copy_key is false the
-// hash table borrows the chrom string instead of duplicating it.
+// Get or create a chromosome's range list (copy_key false: the hash borrows the chrom string).
 static bedList_t *bed_chrom_list(kh_bedHash_t *h, char *chrom, const bool copy_key) {
     khint_t k = kh_get(bedHash, h, chrom);
     if (k == kh_end(h)) {
@@ -554,10 +541,7 @@ static void freeBED(bed_t *bed, const bool owns_names, const bool owns_keys) {
     free(bed);
 }
 
-// Resize [*beg, *end) to size bp, either around its centre or anchored on its
-// start (resize_left) or end (resize_right), taking strand into account. The
-// start is clipped at 0, so ranges near the start of a chromosome can come out
-// shorter than size.
+// Strand-aware resize to size bp (centre, left or right anchored); the start is clipped at 0.
 static void resize_range(uint32_t *beg_p, uint32_t *end_p, const char strand,
         const uint32_t size, const bool resize_left, const bool resize_right) {
     uint32_t beg = *beg_p, end = *end_p;
@@ -727,9 +711,7 @@ static bed_t *readBED(const char *fn, const bool constant_size, const uint32_t s
     return NULL;
 }
 
-// A bed_t covering each whole chromosome of a bigWig (tid < 0), or a single
-// range on one chromosome. Names and hash keys borrow bw->cl->chrom, so free
-// it with freeBED(bed, false, false).
+// Whole chromosomes (tid < 0) or one range, borrowing bw->cl->chrom: free with freeBED(bed, false, false).
 static bed_t *bed_from_bigwig(const bigWigFile_t *bw, const int64_t tid,
         const uint32_t beg, const uint32_t end) {
     bed_t *bed = alloc(sizeof(bed_t));
@@ -1336,8 +1318,7 @@ static int values(int argc, char **argv) {
     }
     fputc('\n', fout);
 
-    // One output row, in genome orientation until it is flipped for '-'
-    // strand ranges. NAN marks positions that fall off the chromosome.
+    // One output row (flipped for '-' strand); NAN marks positions off the chromosome.
     float *row = alloc(sizeof(float) * max(bed->size, 1));
     int64_t nranges = 0;
     for (int64_t i = 0; i < bw->cl->nKeys; i++) {
@@ -1350,8 +1331,7 @@ static int values(int argc, char **argv) {
         for (int j = 0; j < b->n; j++) {
             nranges++;
             uint32_t beg = b->a[j].beg, end = b->a[j].end;
-            // readBED() clips resized ranges at position 0, so a range can be
-            // shorter than the row; the missing bases are off the left end.
+            // Ranges clipped at 0 by readBED() are short; the missing bases are off the left end.
             uint32_t lpad = bed->size - (end - beg);
             for (uint32_t h = 0; h < bed->size; h++) row[h] = NAN;
             uint32_t on_chrom_end = min(end, chromLen);
@@ -1485,8 +1465,7 @@ static void help_merge(void) {
 
 #define BW_MERGE_CHUNK_SIZE 1000000
 
-// Chromosomes present in every input, in the order of the first input. When
-// lengths differ between inputs the shortest is used.
+// Chromosomes present in every input, in the first input's order (shortest length wins).
 static chromSizes_t *consensusChroms(bigWigFile_t **bw_in, const int n_bw) {
     khash_t(str_m) *conChroms = kh_init(str_m);
     khint_t k;

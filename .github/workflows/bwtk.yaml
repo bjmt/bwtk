@@ -3,8 +3,7 @@ on:
   push:
   pull_request:
 
-# Pull requests and tags always run. Other pushes only run when the commit
-# message contains 'build_me'.
+# Pull requests and tags always run; other pushes need 'build_me' in the commit message.
 
 jobs:
   macos:
