@@ -1,5 +1,8 @@
 #include "bigWig.h"
 #include "bwCommon.h"
+#ifdef BW_USE_LIBDEFLATE
+#include "libdeflate.h"
+#endif
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
@@ -288,6 +291,9 @@ static void bwDestroyWriteBuffer(bwWriteBuffer_t *wb) {
     if(wb->firstZoomBuffer) free(wb->firstZoomBuffer);
     if(wb->lastZoomBuffer) free(wb->lastZoomBuffer);
     if(wb->nNodes) free(wb->nNodes);
+#ifdef BW_USE_LIBDEFLATE
+    if(wb->compressor) libdeflate_free_compressor(wb->compressor);
+#endif
     free(wb);
 }
 

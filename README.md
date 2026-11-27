@@ -38,7 +38,7 @@ make install  # PREFIX=/usr/local by default, DESTDIR is also supported
 make z_dyn=1 bw_dyn=1 release
 ```
 
-Please note that the pre-bundled libBigWig comes with curl functionality disabled. If you need to be able to run bwtk on remote files, please link your own version of libBigWig dynamically. The pre-bundled libBigWig is also patched to be faster when reading (it uses [libdeflate](https://github.com/ebiggers/libdeflate), also in `libs/`, and caches recently decompressed blocks), so `score` and `values` will be a few times slower with a system libBigWig.
+Please note that the pre-bundled libBigWig comes with curl functionality disabled. If you need to be able to run bwtk on remote files, please link your own version of libBigWig dynamically. The pre-bundled libBigWig is also patched to be faster (it compresses and decompresses with [libdeflate](https://github.com/ebiggers/libdeflate), also in `libs/`, and caches recently decompressed blocks), so bwtk will be a few times slower with a system libBigWig.
 
 ## Quick start
 

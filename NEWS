@@ -70,6 +70,16 @@ CHANGES IN DEVELOPMENT VERSION
 * Failed runs of `score` and `values` no longer leave a partial output
   file behind.
 
+* Writing bigWigs is about 3x faster (`bg2bw`, `adjust` and `merge` on a
+  100 MB bigWig went from 17-19 s to 6 s), since the bundled libBigWig now
+  also compresses with libdeflate (level 4). The files come out a few
+  percent smaller as well, and the data and zoom levels are unchanged.
+
+* `bg2bw` parses bedGraph lines faster, and bedGraph output from `adjust`
+  and `merge` is built in a buffer instead of one printf per line.
+  Gzipped bedGraphs are now written at zlib level 4 instead of 6, which is
+  about twice as fast for files less than 1% larger.
+
 * Build: `make release` builds the bundled zlib and libBigWig if needed,
   switching between `make release` and `make debug` always rebuilds,
   editing a preset genome triggers a rebuild, and `make install` supports

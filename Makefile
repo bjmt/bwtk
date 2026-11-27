@@ -33,10 +33,10 @@ ZLIB :=$(ZLIBDIR)/libz.a
 LIBBWDIR ?=libs/libBigWig
 LIBBW :=$(LIBBWDIR)/libBigWig.a
 
-# The bundled libBigWig reads blocks with libdeflate (decompression only, so only those files are built).
+# The bundled libBigWig compresses and decompresses blocks with libdeflate (only the zlib-format files are built).
 LIBDEFLATEDIR ?=libs/libdeflate
 LIBDEFLATE :=$(LIBDEFLATEDIR)/libdeflate.a
-LIBDEFLATE_OBJS :=$(addprefix $(LIBDEFLATEDIR)/lib/,deflate_decompress.o zlib_decompress.o adler32.o utils.o arm/cpu_features.o x86/cpu_features.o)
+LIBDEFLATE_OBJS :=$(addprefix $(LIBDEFLATEDIR)/lib/,deflate_decompress.o zlib_decompress.o deflate_compress.o zlib_compress.o adler32.o utils.o arm/cpu_features.o x86/cpu_features.o)
 
 ifeq ($(bw_dyn),)
 	CFLAGS+=-DNOCURL

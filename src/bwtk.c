@@ -80,17 +80,28 @@ static bool parse_double(const char *s, double *out) {
 
 // Strict coordinate parse: digits only, no trailing characters, must fit in a uint32_t.
 static bool parse_u32(const char *s, uint32_t *out) {
-    if (!isdigit((unsigned char) *s)) return false;
-    char *end;
-    errno = 0;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (*end != '\0' || errno == ERANGE || v > UINT32_MAX) return false;
+    if (!*s) return false;
+    uint64_t v = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return false;
+        v = v * 10 + (uint64_t) (*s - '0');
+        if (v > UINT32_MAX) return false;
+    }
     *out = (uint32_t) v;
     return true;
 }
 
 // Anything strtof() accepts with nothing trailing (out-of-range gives inf or 0, like sscanf did).
 static bool parse_float(const char *s, float *out) {
+    // Fast path for whole numbers of up to 7 digits (e.g. "12" or "-3.00"), which a float holds exactly.
+    const char *c = s + (*s == '-');
+    int32_t n = 0, nd = 0;
+    while (*c >= '0' && *c <= '9' && nd < 8) n = n * 10 + (*c++ - '0'), nd++;
+    if (nd && nd < 8 && *c == '.' && c[1]) for (c++; *c == '0'; c++);
+    if (nd && nd < 8 && *c == '\0') {
+        *out = *s == '-' ? -(float) n : (float) n;
+        return true;
+    }
     char *end;
     float v = strtof(s, &end);
     if (end == s || *end != '\0') return false;
@@ -98,20 +109,26 @@ static bool parse_float(const char *s, float *out) {
     return true;
 }
 
+// Same characters as isspace() in the C locale, without the locale lookup.
+static inline bool is_space(const char c) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 // Split a line in place on whitespace into at most max fields, returning how many were found.
 static int split_fields(char *s, char **fields, const int max) {
     int n = 0;
     while (n < max) {
-        while (*s && isspace((unsigned char) *s)) s++;
+        while (*s && is_space(*s)) s++;
         if (*s == '\0') break;
         fields[n++] = s;
-        while (*s && !isspace((unsigned char) *s)) s++;
+        while (*s && !is_space(*s)) s++;
         if (*s) *s++ = '\0';
     }
     return n;
 }
 
 static bool is_header_line(const char *first_field) {
+    if (first_field[0] != 't' && first_field[0] != 'b') return false;
     return strcmp(first_field, "track") == 0 || strcmp(first_field, "browser") == 0;
 }
 
@@ -275,7 +292,8 @@ static int output_open(output_t *o, const char *cmd, char *path, const bool bg) 
             return 1;
         }
     } else {
-        o->gz = gzopen(path, "wb");
+        // Level 4 is about twice as fast as the default (6) for under 1% larger bedGraph files.
+        o->gz = gzopen(path, "wb4");
         if (o->gz == NULL) {
             fprintf(stderr, "[E::%s] Failed to open file '%s': %s\n", cmd, path, strerror(errno));
             return 1;
@@ -373,6 +391,22 @@ static void ranges_free(ranges_t *r) {
     free(r);
 }
 
+// Write the decimal digits of v at w, returning the end.
+static inline char *put_u32(char *w, uint32_t v) {
+    char tmp[10];
+    int n = 0;
+    do tmp[n++] = (char) ('0' + v % 10); while (v /= 10);
+    while (n) *w++ = tmp[--n];
+    return w;
+}
+
+// Write len bytes to a bedGraph output (stdout or gzip).
+static void output_write(output_t *o, const char *s, size_t len) {
+    if (!len) return;
+    if (o->to_stdout) fwrite(s, 1, len, o->f);
+    else gzwrite(o->gz, s, (unsigned) len);
+}
+
 static void ranges_flush(output_t *o, ranges_t *r) {
     if (!r->n) return;
     if (!o->bg) {
@@ -384,13 +418,37 @@ static void ranges_flush(output_t *o, ranges_t *r) {
         }
         r->times_added++;
     } else {
+        // Lines are built in one buffer and written in large chunks rather than one printf per line.
+        char buf[1 << 16];
+        size_t used = 0, clen = 0;
+        const char *last_chrom = NULL;
         for (int i = 0; i < r->n; i++) {
-            if (o->to_stdout) {
-                fprintf(o->f, "%s\t%"PRIu32"\t%"PRIu32"\t%g\n", r->chrom[i], r->start[i], r->end[i], (double) r->val[i]);
-            } else {
-                gzprintf(o->gz, "%s\t%"PRIu32"\t%"PRIu32"\t%g\n", r->chrom[i], r->start[i], r->end[i], (double) r->val[i]);
+            if (r->chrom[i] != last_chrom) {
+                last_chrom = r->chrom[i];
+                clen = strlen(last_chrom);
             }
+            // Chrom, two coordinates, "%g" of a float and the separators.
+            size_t need = clen + 48;
+            if (used + need > sizeof buf) {
+                output_write(o, buf, used);
+                used = 0;
+            }
+            if (need > sizeof buf) {
+                output_write(o, last_chrom, clen);
+                used = (size_t) snprintf(buf, sizeof buf, "\t%"PRIu32"\t%"PRIu32"\t%g\n", r->start[i], r->end[i], (double) r->val[i]);
+                continue;
+            }
+            char *w = buf + used;
+            memcpy(w, last_chrom, clen);
+            w += clen;
+            *w++ = '\t';
+            w = put_u32(w, r->start[i]);
+            *w++ = '\t';
+            w = put_u32(w, r->end[i]);
+            w += snprintf(w, 32, "\t%g\n", (double) r->val[i]);
+            used = (size_t) (w - buf);
         }
+        output_write(o, buf, used);
     }
     r->n = 0;
 }
@@ -2129,6 +2187,7 @@ static int bg2bw(int argc, char **argv) {
     kstring_t str = { 0, 0, NULL };
     int dret, ks_len;
     char *chrom_last = NULL;
+    const char *k_name = NULL;
     int64_t frow = 0, erow = 0;
     uint32_t end_last = 0;
     while ((ks_len = ks_getuntil(ks_bg, KS_SEP_LINE, &str, &dret)) >= 0) {
@@ -2143,7 +2202,11 @@ static int bg2bw(int argc, char **argv) {
             fprintf(stderr, "[E::bg2bw] Error: Malformed bedGraph data on line %"PRId64"\n", frow);
             goto bg2bw_fail;
         }
-        k = kh_get(str_m, bgChroms, f[0]);
+        // Most lines are on the same chromosome as the last one, so skip hashing the name again.
+        if (k_name == NULL || strcmp(f[0], k_name) != 0) {
+            k = kh_get(str_m, bgChroms, f[0]);
+            k_name = k == kh_end(bgChroms) ? NULL : kh_key(bgChroms, k);
+        }
         if (k == kh_end(bgChroms)) {
             if (!ignore_unknown_chr) {
                 fprintf(stderr, "[E::bg2bw] Found unknown chrom '%s' on line %"PRId64"\n", f[0], frow);

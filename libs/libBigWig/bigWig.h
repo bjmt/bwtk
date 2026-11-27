@@ -204,6 +204,7 @@ typedef struct {
     uint64_t *nNodes; /**<The number of leaf nodes per zoom level, useful for determining duplicate levels*/
     uLongf compressPsz; /**<The size of the compression buffer*/
     void *compressP; /**<A compressed buffer of size compressPsz*/
+    void *compressor; /**<A libdeflate compressor, only used when built with BW_USE_LIBDEFLATE*/
 } bwWriteBuffer_t;
 
 /*!

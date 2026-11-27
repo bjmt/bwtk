@@ -5,6 +5,29 @@
 #include <math.h>
 #include "bigWig.h"
 #include "bwCommon.h"
+#ifdef BW_USE_LIBDEFLATE
+#include "libdeflate.h"
+#ifndef BW_DEFLATE_LEVEL
+#define BW_DEFLATE_LEVEL 4
+#endif
+#endif
+
+//zlib-compress len bytes of src into dst, which holds *sz bytes; *sz is set to the compressed size. Returns 0 on success.
+static int bwCompress(bigWigFile_t *fp, void *dst, uLongf *sz, const void *src, uLong len) {
+#ifdef BW_USE_LIBDEFLATE
+    bwWriteBuffer_t *wb = fp->writeBuffer;
+    size_t n;
+    if(!wb->compressor) wb->compressor = libdeflate_alloc_compressor(BW_DEFLATE_LEVEL);
+    if(wb->compressor) {
+        n = libdeflate_zlib_compress(wb->compressor, src, len, dst, *sz);
+        if(n) {
+            *sz = n;
+            return 0;
+        }
+    }
+#endif
+    return compress(dst, sz, src, len) != Z_OK;
+}
 
 /// @cond SKIP
 struct val_t {
@@ -342,7 +365,7 @@ static int flushBuffer(bigWigFile_t *fp) {
 
     if(sz) {
         //compress
-        if(compress(wb->compressP, &sz, wb->p, wb->l) != Z_OK) return 9;
+        if(bwCompress(fp, wb->compressP, &sz, wb->p, wb->l)) return 9;
 
         //write the data to disk
         if(fwrite(wb->compressP, sizeof(uint8_t), sz, fp->URL->x.fp) != sz) return 10;
@@ -997,7 +1020,7 @@ static int compressZoomBuffer(bigWigFile_t *fp, bwZoomBuffer_t *zb) {
     zb->tid1 = p[last];
     zb->end1 = p[last+2];
 
-    if(compress(fp->writeBuffer->compressP, &sz, zb->p, zb->l) != Z_OK) return 2;
+    if(bwCompress(fp, fp->writeBuffer->compressP, &sz, zb->p, zb->l)) return 2;
     c = malloc(sz);
     if(!c) return 3;
     memcpy(c, fp->writeBuffer->compressP, sz);
