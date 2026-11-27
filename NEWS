@@ -36,6 +36,24 @@ CHANGES IN DEVELOPMENT VERSION
 
 * `bwtk version` now prints to stdout.
 
+* New `adjust` options: `-v` drops the `-b` ranges instead of keeping them,
+  `-w` averages scores into fixed-size windows (skipping bases without
+  signal), and `-N` scales scores so that the total signal equals a given
+  value (the scale factor is reported).
+
+* New `-k` option for `score` and `values` to keep the order of the BED
+  file in the output.
+
+* New preset genomes for `bg2bw -p`: tair12, hg38, mm10 and dm6 (primary
+  chromosomes only, with UCSC-style names via `-u` as before). `-g` now
+  also accepts a bigWig, copying its chromosome sizes.
+
+* New `-s name|size` option for `chroms` to sort the output.
+
+* `merge` now works over intervals instead of single bases, which is much
+  faster for files with long intervals (e.g. ~6x for 1 kb bins), with
+  identical output. The limit of 65535 inputs is gone as well.
+
 * Build: `make release` builds the bundled zlib and libBigWig if needed,
   switching between `make release` and `make debug` always rebuilds,
   editing a preset genome triggers a rebuild, and `make install` supports

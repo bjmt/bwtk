@@ -41,14 +41,14 @@ assert_eq() {
 
 assert_contains() {
   local file="$1" pattern="$2"
-  if grep -qF "$pattern" "$file"; then return 0; fi
+  if grep -qF -- "$pattern" "$file"; then return 0; fi
   echo "  assert_contains: '$pattern' not found in $file" >&2
   return 1
 }
 
 assert_not_contains() {
   local file="$1" pattern="$2"
-  if ! grep -qF "$pattern" "$file"; then return 0; fi
+  if ! grep -qF -- "$pattern" "$file"; then return 0; fi
   echo "  assert_not_contains: '$pattern' unexpectedly found in $file" >&2
   return 1
 }
@@ -1217,6 +1217,165 @@ test_version_to_stdout() {
 }
 
 # ---------------------------------------------------------------------------
+# New features: adjust -v/-w/-N, score/values -k, presets, bg2bw -g bigWig, chroms -s, merge sweep
+# ---------------------------------------------------------------------------
+
+# make_feat_bw <dir>: c1 (100 bp) and c2 (50 bp) with a few intervals
+make_feat_bw() {
+  write_chromsizes "$1/a.sizes" "c1 100" "c2 50"
+  write_bg "$1/a.bg" "c1 0 10 1" "c1 10 20 3" "c1 30 35 5" "c1 95 100 2" "c2 0 50 4"
+  make_bw "$1/a.bw" "$1/a.sizes" "$1/a.bg"
+}
+
+test_adjust_exclude_v() {
+  local d="$1"; make_feat_bw "$d" || return 1
+  write_bed "$d/ex.bed" "c1 5 32" "c2 10 20"
+  "$BWTK" adjust -i "$d/a.bw" -b "$d/ex.bed" -v -B -o - > "$d/out.bg" 2>"$d/err" || return 1
+  assert_eq "excluded" "$(tr '\t' ' ' < "$d/out.bg" | tr '\n' ';')" \
+    "c1 0 5 1;c1 32 35 5;c1 95 100 2;c2 0 10 4;c2 20 50 4;"
+}
+
+test_adjust_v_requires_b() {
+  local d="$1"
+  "$BWTK" adjust -v -i "$SHARED/basic.bw" -o "$d/out.bw" 2>"$d/err" && return 1
+  assert_contains "$d/err" "-v requires -b"
+}
+
+test_adjust_window_mean() {
+  local d="$1"; make_feat_bw "$d" || return 1
+  # [0,25): (10x1 + 10x3) / 20 covered bases = 2; [50,75) has no signal; c2's two windows merge.
+  "$BWTK" adjust -i "$d/a.bw" -w 25 -B -o - > "$d/out.bg" 2>"$d/err" || return 1
+  assert_eq "windows" "$(tr '\t' ' ' < "$d/out.bg" | tr '\n' ';')" \
+    "c1 0 25 2;c1 25 50 5;c1 75 100 2;c2 0 50 4;"
+}
+
+test_adjust_window_clipped_to_range() {
+  local d="$1"; make_feat_bw "$d" || return 1
+  # c1:6-30 is [5,30): windows are clipped to the range, and [20,30) has no signal.
+  "$BWTK" adjust -i "$d/a.bw" -r c1:6-30 -w 10 -B -o - > "$d/out.bg" 2>"$d/err" || return 1
+  assert_eq "windows" "$(tr '\t' ' ' < "$d/out.bg" | tr '\n' ';')" "c1 5 10 1;c1 10 20 3;"
+}
+
+test_adjust_window_invalid() {
+  local d="$1"
+  "$BWTK" adjust -w 0 -i "$SHARED/basic.bw" -o "$d/out.bw" 2>"$d/err" && return 1
+  assert_contains "$d/err" "-w must be a positive integer"
+}
+
+test_adjust_normalize_N() {
+  local d="$1"; make_feat_bw "$d" || return 1
+  # Total signal is 10 + 30 + 25 + 10 + 200 = 275.
+  "$BWTK" adjust -i "$d/a.bw" -N 1000 -B -o - > "$d/out.bg" 2>"$d/err" || return 1
+  assert_contains "$d/err" "Total signal is 275" || return 1
+  local total; total=$(awk '{t += ($3 - $2) * $4} END {printf "%.0f", t}' "$d/out.bg")
+  assert_eq "scaled total" "$total" "1000"
+}
+
+test_adjust_normalize_N_with_subset() {
+  local d="$1"; make_feat_bw "$d" || return 1
+  # Only the subset counts towards the total: c1 [0,50) has 10 + 30 + 25 = 65.
+  "$BWTK" adjust -i "$d/a.bw" -r c1:1-50 -N 130 -B -o - > "$d/out.bg" 2>"$d/err" || return 1
+  assert_contains "$d/err" "Total signal is 65" || return 1
+  assert_eq "first value" "$(awk 'NR==1{print $4}' "$d/out.bg")" "2"
+}
+
+test_adjust_normalize_N_zero_signal_fails() {
+  local d="$1"
+  write_chromsizes "$d/cs" "c1 100"
+  write_bg "$d/z.bg" "c1 0 10 0"
+  make_bw "$d/z.bw" "$d/cs" "$d/z.bg" || return 1
+  "$BWTK" adjust -i "$d/z.bw" -N 10 -o "$d/out.bw" 2>"$d/err" && return 1
+  assert_contains "$d/err" "the total signal is 0" || return 1
+  [ ! -e "$d/out.bw" ]
+}
+
+test_score_k_keeps_bed_order() {
+  local d="$1"
+  write_bed "$d/in.bed" "chr2 100 200 b" "chr1 300 400 c" "chr1 0 100 a"
+  "$BWTK" score -k -i "$SHARED/multi.bw" -b "$d/in.bed" -o "$d/k.tsv" 2>"$d/err" || return 1
+  assert_eq "-k order" "$(tail -n +2 "$d/k.tsv" | cut -f1 | tr '\n' ' ')" "b c a " || return 1
+  "$BWTK" score -i "$SHARED/multi.bw" -b "$d/in.bed" -o "$d/d.tsv" 2>"$d/err" || return 1
+  assert_eq "default order" "$(tail -n +2 "$d/d.tsv" | cut -f1 | tr '\n' ' ')" "a c b "
+}
+
+test_values_k_keeps_bed_order() {
+  local d="$1"
+  write_bed "$d/in.bed" "chr1 500 510 z 0 -" "chr1 0 10 y 0 +" "chr2 0 10 x 0 +"
+  "$BWTK" values -k -i "$SHARED/multi.bw" -b "$d/in.bed" -o "$d/k.tsv" 2>"$d/err" || return 1
+  assert_eq "-k order" "$(tail -n +2 "$d/k.tsv" | cut -f1 | tr '\n' ' ')" "z y x " || return 1
+  assert_eq "x row" "$(awk '$1=="x"' "$d/k.tsv" | cut -f2- | tr '\t' ' ')" "7 7 7 7 7 7 7 7 7 7"
+}
+
+test_bg2bw_all_presets() {
+  local d="$1" p
+  for p in "tair10 1 30427671" "tair12 1 32637894" "hg38 1 248956422" "mm10 1 195471971" "dm6 2L 23513712"; do
+    set -- $p
+    printf '%s\t0\t10\t1\n' "$2" > "$d/in.bg"
+    "$BWTK" bg2bw -p "$1" -i "$d/in.bg" -o "$d/$1.bw" 2>"$d/err" || { echo "  $1 failed" >&2; return 1; }
+    assert_eq "$1 first chrom" "$("$BWTK" chroms -i "$d/$1.bw" -o - | head -1 | tr '\t' ' ')" "$2 $3" || return 1
+  done
+  printf 'chr1\t0\t10\t1\n' > "$d/in.bg"
+  "$BWTK" bg2bw -p tair12 -u -i "$d/in.bg" -o "$d/u.bw" 2>"$d/err" || return 1
+  assert_eq "tair12 ucsc names" "$("$BWTK" chroms -i "$d/u.bw" -o - | cut -f1 | tr '\n' ' ')" \
+    "chr1 chr2 chr3 chr4 chr5 chrM chrC "
+}
+
+test_bg2bw_unknown_preset_lists_available() {
+  local d="$1"
+  write_bg "$d/in.bg" "1 0 10 1"
+  "$BWTK" bg2bw -p hg19 -i "$d/in.bg" -o "$d/out.bw" 2>"$d/err" && return 1
+  assert_contains "$d/err" "available: tair10, tair12, hg38, mm10, dm6"
+}
+
+test_bg2bw_chromsizes_from_bigwig() {
+  local d="$1"
+  write_bg "$d/in.bg" "chr2 0 100 3"
+  "$BWTK" bg2bw -g "$SHARED/multi.bw" -i "$d/in.bg" -o "$d/out.bw" 2>"$d/err" || return 1
+  assert_eq "chroms" "$("$BWTK" chroms -i "$d/out.bw" -o - | tr '\t\n' ' ;')" "chr1 1000;chr2 1000;"
+}
+
+test_chroms_sort() {
+  local d="$1"
+  write_chromsizes "$d/cs" "chr10 500" "chr2 900" "chr1 100" "chrM 900"
+  write_bg "$d/in.bg" "chr10 0 5 1" "chr2 0 5 1" "chr1 0 5 1" "chrM 0 5 1"
+  make_bw "$d/in.bw" "$d/cs" "$d/in.bg" || return 1
+  assert_eq "default" "$("$BWTK" chroms -i "$d/in.bw" -o - | cut -f1 | tr '\n' ' ')" "chr10 chr2 chr1 chrM " || return 1
+  assert_eq "name" "$("$BWTK" chroms -s name -i "$d/in.bw" -o - | cut -f1 | tr '\n' ' ')" "chr1 chr10 chr2 chrM " || return 1
+  assert_eq "size" "$("$BWTK" chroms -s size -i "$d/in.bw" -o - | cut -f1 | tr '\n' ' ')" "chr2 chrM chr10 chr1 " || return 1
+  "$BWTK" chroms -s bogus -i "$d/in.bw" -o - 2>"$d/err" && return 1
+  assert_contains "$d/err" "-s must be 'name' or 'size'"
+}
+
+test_merge_sweep_overlaps() {
+  local d="$1"
+  # a = [0,10) 2, b = [5,15) 4, chrom is 20 bp: checks every segment of the sweep.
+  write_chromsizes "$d/cs" "c 20"
+  write_bg "$d/a.bg" "c 0 10 2"
+  write_bg "$d/b.bg" "c 5 15 4"
+  make_bw "$d/a.bw" "$d/cs" "$d/a.bg" && make_bw "$d/b.bw" "$d/cs" "$d/b.bg" || return 1
+  local m
+  for m in ":c 0 5 2;c 5 10 3;c 10 15 4;" "-z:c 0 5 1;c 5 10 3;c 10 15 2;c 15 20 0;" \
+           "-S:c 0 5 2;c 5 10 6;c 10 15 4;" "-M:c 0 5 2;c 5 15 4;" "-n:c 0 10 2;c 10 15 4;" \
+           "-z -n:c 0 5 0;c 5 10 2;c 10 20 0;" "-z -M:c 0 5 2;c 5 15 4;c 15 20 0;"; do
+    local flags=${m%%:*} want=${m#*:}
+    "$BWTK" merge $flags -B -o - "$d/a.bw" "$d/b.bw" > "$d/out.bg" 2>"$d/err" || return 1
+    assert_eq "merge [$flags]" "$(tr '\t' ' ' < "$d/out.bg" | tr '\n' ';')" "$want" || return 1
+  done
+}
+
+test_merge_sweep_shortest_length() {
+  local d="$1"
+  # Chromosome lengths differ: the shorter one is used, and intervals past it are dropped.
+  write_chromsizes "$d/a.cs" "c 100"
+  write_chromsizes "$d/b.cs" "c 60"
+  write_bg "$d/a.bg" "c 40 100 1"
+  write_bg "$d/b.bg" "c 0 60 3"
+  make_bw "$d/a.bw" "$d/a.cs" "$d/a.bg" && make_bw "$d/b.bw" "$d/b.cs" "$d/b.bg" || return 1
+  "$BWTK" merge -B -o - "$d/a.bw" "$d/b.bw" > "$d/out.bg" 2>"$d/err" || return 1
+  assert_eq "merged" "$(tr '\t' ' ' < "$d/out.bg" | tr '\n' ';')" "c 0 40 3;c 40 60 2;"
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1315,6 +1474,22 @@ for t in \
   score_B_unknown_stat_lists_size \
   score_B_size \
   version_to_stdout \
+  adjust_exclude_v \
+  adjust_v_requires_b \
+  adjust_window_mean \
+  adjust_window_clipped_to_range \
+  adjust_window_invalid \
+  adjust_normalize_N \
+  adjust_normalize_N_with_subset \
+  adjust_normalize_N_zero_signal_fails \
+  score_k_keeps_bed_order \
+  values_k_keeps_bed_order \
+  bg2bw_all_presets \
+  bg2bw_unknown_preset_lists_available \
+  bg2bw_chromsizes_from_bigwig \
+  chroms_sort \
+  merge_sweep_overlaps \
+  merge_sweep_shortest_length \
 ; do
   run_test "$t"
 done

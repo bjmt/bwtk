@@ -161,8 +161,8 @@ static FILE *open_text_output(const char *path, const char *cmd) {
 
 // Shared by bg2bw, adjust and merge, applied as add -> multiply -> log10 -> trim -> step.
 typedef struct {
-    float add, mult, trim, step;
-    bool do_log10, use_trim;
+    float add, mult, trim, step, scale;
+    bool do_log10, use_trim, use_scale;
     int64_t n_bad_log10;
 } transform_t;
 
@@ -218,6 +218,7 @@ static int parse_transform_opt(transform_t *t, const int opt, const char *arg, c
 }
 
 static inline float apply_transform(transform_t *t, float val) {
+    if (t->use_scale) val *= t->scale;
     val += t->add;
     val *= t->mult;
     if (t->do_log10) {
@@ -734,6 +735,33 @@ static bed_t *bed_from_bigwig(const bigWigFile_t *bw, const int64_t tid,
     return bed;
 }
 
+// Parts of each bigWig chromosome not covered by excl (sorted and unified), borrowing bw->cl->chrom.
+static bed_t *bed_complement(const bigWigFile_t *bw, kh_bedHash_t *excl) {
+    bed_t *bed = alloc(sizeof(bed_t));
+    bed->data = kh_init(bedHash);
+    for (int64_t i = 0; i < bw->cl->nKeys; i++) {
+        char *chrom = bw->cl->chrom[i];
+        uint32_t len = bw->cl->len[i], pos = 0;
+        bedList_t *p = bed_chrom_list(bed->data, chrom, false);
+        bool ok = p != NULL;
+        khint_t k = kh_get(bedHash, excl, chrom);
+        if (ok && k != kh_end(excl)) {
+            bedList_t *x = &kh_val(excl, k);
+            for (int j = 0; ok && j < x->n && pos < len; j++) {
+                if (x->a[j].beg > pos) ok = bed_list_push(p, pos, min(x->a[j].beg, len), '.', -1);
+                pos = max(pos, x->a[j].end);
+            }
+        }
+        if (ok && pos < len) ok = bed_list_push(p, pos, len, '.', -1);
+        if (!ok) {
+            fprintf(stderr, "[E::bed_complement] Out of memory\n");
+            exit(EXIT_FAILURE);
+        }
+        bed->n += p->n;
+    }
+    return bed;
+}
+
 static int *bed_index_core(int n, bedItem_t *a) {
     int i, j, l, *idx, *new_idx;
     l = 0; idx = 0;
@@ -946,12 +974,96 @@ static void help_adjust(void) {
         "    -o    Output bigWig file\n"
         "    -B    Output as bedGraph.gz ('-o-' for ungzipped stdout)\n"
         "    -b    Subset to ranges in a BED file ('-' for stdin)\n"
+        "    -v    Invert -b: drop the BED ranges instead of keeping them\n"
         "    -r    Subset to a single range (chrName:X-Y)\n"
+        "    -w    Average scores in windows of this size (bp), skipping bases without signal\n"
+        "    -N    Scale scores so the total signal (sum of score x bp) equals this value\n"
         TRANSFORM_HELP
         "    -h    Print this message and exit\n"
-        "Order of operations: a -> m -> l -> t -> s\n"
+        "Order of operations: N -> w -> a -> m -> l -> t -> s\n"
         , BWTK_VERSION, BWTK_YEAR
     );
+}
+
+// State for walking the adjust ranges: either summing signal (-N) or writing it out.
+typedef struct {
+    output_t *out;
+    ranges_t *ranges;
+    transform_t *tf;
+    bool count_only;
+    double total;
+    uint32_t window;
+    char *wchrom;
+    uint32_t wstart, wend;
+    double wsum;
+    uint64_t wcov;
+} adjust_ctx_t;
+
+static void adjust_window_flush(adjust_ctx_t *c) {
+    if (!c->wcov) return;
+    float val = apply_transform(c->tf, (float) (c->wsum / (double) c->wcov));
+    ranges_push(c->out, c->ranges, c->wchrom, c->wstart, c->wend, val);
+    c->wsum = 0;
+    c->wcov = 0;
+}
+
+// Handle [s, e) of one interval inside the range [rs, re).
+static void adjust_interval(adjust_ctx_t *c, char *chrom, const uint32_t rs, const uint32_t re,
+        uint32_t s, const uint32_t e, const float v) {
+    if (c->count_only) {
+        if (!isnan(v)) c->total += (double) v * (double) (e - s);
+    } else if (!c->window) {
+        ranges_push(c->out, c->ranges, chrom, s, e, apply_transform(c->tf, v));
+    } else {
+        while (s < e) {
+            uint32_t grid = s - s % c->window;
+            uint32_t ws = max(grid, rs);
+            uint32_t we = (uint32_t) min((uint64_t) grid + c->window, (uint64_t) re);
+            if (c->wcov && (c->wchrom != chrom || c->wstart != ws)) adjust_window_flush(c);
+            if (!c->wcov) {
+                c->wchrom = chrom;
+                c->wstart = ws;
+                c->wend = we;
+            }
+            uint32_t n = min(e, we) - s;
+            c->wsum += (double) v * (double) n;
+            c->wcov += n;
+            s += n;
+        }
+    }
+}
+
+static int adjust_ranges(bigWigFile_t *bw, bed_t *bed, adjust_ctx_t *c) {
+    for (int64_t i = 0; i < bw->cl->nKeys; i++) {
+        char *chromName = bw->cl->chrom[i];
+        khint_t k = kh_get(bedHash, bed->data, chromName);
+        if (k == kh_end(bed->data)) continue;
+        bedList_t *b = &kh_val(bed->data, k);
+        for (int j = 0; j < b->n; j++) {
+            uint32_t bed_start = b->a[j].beg, bed_end = min(b->a[j].end, bw->cl->len[i]);
+            if (bed_start >= bed_end) continue;
+            bwOverlapIterator_t *bwIt = bwOverlappingIntervalsIterator(bw, chromName, bed_start, bed_end, BW_ITERATOR_CHUNKS);
+            if (bwIt == NULL) {
+                fprintf(stderr, "[E::adjust] Error traversing bigWig\n");
+                return 1;
+            }
+            while (bwIt->data) {
+                for (int64_t h = 0; h < bwIt->intervals->l; h++) {
+                    uint32_t start = max(bwIt->intervals->start[h], bed_start);
+                    uint32_t end = min(bwIt->intervals->end[h], bed_end);
+                    if (start < end) adjust_interval(c, chromName, bed_start, bed_end, start, end, bwIt->intervals->value[h]);
+                }
+                bwIt = bwIteratorNext(bwIt);
+                if (bwIt == NULL) {
+                    fprintf(stderr, "[E::adjust] Error traversing bigWig\n");
+                    return 1;
+                }
+            }
+            bwIteratorDestroy(bwIt);
+            if (!c->count_only) adjust_window_flush(c);
+        }
+    }
+    return 0;
 }
 
 static int adjust(int argc, char **argv) {
@@ -965,17 +1077,32 @@ static int adjust(int argc, char **argv) {
         return EXIT_FAILURE;
     }
     char *in_path = NULL, *bedfn = NULL, *outfn = NULL, *rRange = NULL;
-    bool bg = false;
+    bool bg = false, invert = false;
+    uint32_t window = 0;
+    double target = 0.0;
     transform_t tf;
     transform_init(&tf);
     int opt;
-    while ((opt = getopt(argc, argv, "i:b:r:o:B" TRANSFORM_OPTS "h")) != -1) {
+    while ((opt = getopt(argc, argv, "i:b:r:o:Bvw:N:" TRANSFORM_OPTS "h")) != -1) {
         switch (opt) {
             case 'i': in_path = optarg; break;
             case 'b': bedfn = optarg; break;
             case 'r': rRange = optarg; break;
             case 'o': outfn = optarg; break;
             case 'B': bg = true; break;
+            case 'v': invert = true; break;
+            case 'w':
+                if (!parse_u32(optarg, &window) || window == 0) {
+                    fprintf(stderr, "[E::adjust] -w must be a positive integer\n");
+                    return EXIT_FAILURE;
+                }
+                break;
+            case 'N':
+                if (!parse_double(optarg, &target) || !(target > 0.0) || isinf(target)) {
+                    fprintf(stderr, "[E::adjust] -N must be a positive number\n");
+                    return EXIT_FAILURE;
+                }
+                break;
             case 'h':
                 help_adjust();
                 return EXIT_SUCCESS;
@@ -995,6 +1122,10 @@ static int adjust(int argc, char **argv) {
         fprintf(stderr, "[E::adjust] -b and -r cannot both be used\n");
         return EXIT_FAILURE;
     }
+    if (invert && bedfn == NULL) {
+        fprintf(stderr, "[E::adjust] -v requires -b\n");
+        return EXIT_FAILURE;
+    }
     bigWigFile_t *bw_in = open_bw_input(in_path, "adjust");
     if (bw_in == NULL) return EXIT_FAILURE;
 
@@ -1004,6 +1135,11 @@ static int adjust(int argc, char **argv) {
         if (bed == NULL) return EXIT_FAILURE;
         bed_index(bed->data);
         bed->n = bed_unify(bed->data);
+        if (invert) {
+            bed_t *keep = bed_complement(bw_in, bed->data);
+            freeBED(bed, true, true);
+            bed = keep;
+        }
     } else if (rRange != NULL) {
         uint32_t beg, end;
         uint32_t tid = parseSingleRange(rRange, bw_in, &beg, &end);
@@ -1013,6 +1149,22 @@ static int adjust(int argc, char **argv) {
         bed = bed_from_bigwig(bw_in, -1, 0, 0);
     }
 
+    adjust_ctx_t ctx = { 0 };
+    ctx.tf = &tf;
+    ctx.window = window;
+    if (target > 0.0) {
+        ctx.count_only = true;
+        if (adjust_ranges(bw_in, bed, &ctx)) return EXIT_FAILURE;
+        if (!(ctx.total > 0.0) || isinf(ctx.total)) {
+            fprintf(stderr, "[E::adjust] Can't use -N: the total signal is %g\n", ctx.total);
+            return EXIT_FAILURE;
+        }
+        tf.use_scale = true;
+        tf.scale = (float) (target / ctx.total);
+        fprintf(stderr, "[I::adjust] Total signal is %g, scaling by %g\n", ctx.total, (double) tf.scale);
+        ctx.count_only = false;
+    }
+
     output_t out;
     if (output_open(&out, "adjust", outfn, bg)) return EXIT_FAILURE;
     if (output_write_header(&out, bw_in->cl->chrom, bw_in->cl->len, bw_in->cl->nKeys)) {
@@ -1020,40 +1172,15 @@ static int adjust(int argc, char **argv) {
     }
 
     ranges_t *ranges = ranges_new();
-    for (int64_t i = 0; i < bw_in->cl->nKeys; i++) {
-        char *chromName = bw_in->cl->chrom[i];
-        khint_t k = kh_get(bedHash, bed->data, chromName);
-        if (k == kh_end(bed->data)) continue;
-        bedList_t *b = &kh_val(bed->data, k);
-        for (int j = 0; j < b->n; j++) {
-            uint32_t bed_start = b->a[j].beg, bed_end = b->a[j].end;
-            bwOverlapIterator_t *bwIt = bwOverlappingIntervalsIterator(bw_in, chromName, bed_start, bed_end, BW_ITERATOR_CHUNKS);
-            if (bwIt == NULL) {
-                fprintf(stderr, "[E::adjust] Error traversing bigWig\n");
-                goto adjust_fail;
-            }
-            while (bwIt->data) {
-                for (int64_t h = 0; h < bwIt->intervals->l; h++) {
-                    uint32_t start = max(bwIt->intervals->start[h], bed_start);
-                    uint32_t end = min(bwIt->intervals->end[h], bed_end);
-                    float val = apply_transform(&tf, bwIt->intervals->value[h]);
-                    ranges_push(&out, ranges, chromName, start, end, val);
-                }
-                bwIt = bwIteratorNext(bwIt);
-                if (bwIt == NULL) {
-                    fprintf(stderr, "[E::adjust] Error traversing bigWig\n");
-                    goto adjust_fail;
-                }
-            }
-            bwIteratorDestroy(bwIt);
-        }
-    }
+    ctx.out = &out;
+    ctx.ranges = ranges;
+    if (adjust_ranges(bw_in, bed, &ctx)) goto adjust_fail;
     ranges_flush(&out, ranges);
     if (output_close(&out)) return EXIT_FAILURE;
     transform_report(&tf, "adjust");
 
     ranges_free(ranges);
-    freeBED(bed, bedfn != NULL, bedfn != NULL);
+    freeBED(bed, bedfn != NULL && !invert, bedfn != NULL && !invert);
     bwClose(bw_in);
     bwCleanup();
     return EXIT_SUCCESS;
@@ -1061,6 +1188,47 @@ static int adjust(int argc, char **argv) {
 adjust_fail:
     output_abort(&out);
     return EXIT_FAILURE;
+}
+
+// Called for each BED range on a chromosome of the bigWig; returns nonzero on error.
+typedef int (*range_fn_t)(bigWigFile_t *bw, int64_t tid, const bedItem_t *item, void *ctx);
+
+// Visit BED ranges in bigWig chromosome order, or in BED input order with keep_order. Returns the count, or -1.
+static int64_t bed_visit(bigWigFile_t *bw, bed_t *bed, const bool keep_order, range_fn_t fn, void *ctx) {
+    int64_t n = 0;
+    if (!keep_order) {
+        for (int64_t i = 0; i < bw->cl->nKeys; i++) {
+            khint_t k = kh_get(bedHash, bed->data, bw->cl->chrom[i]);
+            if (k == kh_end(bed->data)) continue;
+            bedList_t *b = &kh_val(bed->data, k);
+            for (int j = 0; j < b->n; j++, n++) {
+                if (fn(bw, i, &b->a[j], ctx)) return -1;
+            }
+        }
+        return n;
+    }
+    typedef struct { int64_t tid; const bedItem_t *item; } slot_t;
+    slot_t *slots = alloc(sizeof(slot_t) * max(bed->n, 1));
+    for (khint_t k = kh_begin(bed->data); k != kh_end(bed->data); k++) {
+        if (!kh_exist(bed->data, k)) continue;
+        uint32_t tid = bwGetTid(bw, kh_key(bed->data, k));
+        if (tid == (uint32_t) -1) continue;
+        bedList_t *b = &kh_val(bed->data, k);
+        for (int j = 0; j < b->n; j++) {
+            slots[b->a[j].namei].tid = tid;
+            slots[b->a[j].namei].item = &b->a[j];
+        }
+    }
+    for (int64_t i = 0; i < bed->n; i++) {
+        if (!slots[i].item) continue;
+        if (fn(bw, slots[i].tid, slots[i].item, ctx)) {
+            free(slots);
+            return -1;
+        }
+        n++;
+    }
+    free(slots);
+    return n;
 }
 
 // score ----------------------------------------------------------------------
@@ -1074,6 +1242,7 @@ static void help_score(void) {
         "    -b    BED file to score, otherwise scores chromosomes ('-' for stdin)\n"
         "    -B    Return a BED instead with this stat in the score column\n"
         "          (size, covered, sum, mean0, mean, min, max)\n"
+        "    -k    Keep the BED order (default: bigWig chromosome order, then position)\n"
         "    -h    Print this message and exit\n"
         , BWTK_VERSION, BWTK_YEAR
     );
@@ -1094,6 +1263,63 @@ static const char *BWSTAT_NAMES[] = {
     NULL, "size", "covered", "sum", "mean0", "mean", "min", "max"
 };
 
+typedef struct {
+    FILE *fout;
+    bed_t *bed;
+    enum BWSTAT stat;
+} score_ctx_t;
+
+static int score_range(bigWigFile_t *bw, int64_t tid, const bedItem_t *item, void *vctx) {
+    score_ctx_t *c = vctx;
+    char *chromName = bw->cl->chrom[tid];
+    uint32_t bed_start = item->beg, bed_end = item->end;
+    uint32_t size = bed_end - bed_start, covered = 0;
+    double sum = 0, mean0 = (double) NAN, mean = (double) NAN, min_val = (double) NAN, max_val = (double) NAN;
+    bool first = true;
+    bwOverlapIterator_t *bwVals = bwOverlappingIntervalsIterator(bw, chromName, bed_start, bed_end, BW_ITERATOR_CHUNKS);
+    if (bwVals == NULL) {
+        fprintf(stderr, "[E::score] Error traversing bigWig\n");
+        return 1;
+    }
+    while (bwVals->data) {
+        for (int64_t h = 0; h < bwVals->intervals->l; h++) {
+            double v = (double) bwVals->intervals->value[h];
+            if (first) {
+                max_val = min_val = v;
+                first = false;
+            }
+            min_val = min(min_val, v);
+            max_val = max(max_val, v);
+            uint32_t start = max(bed_start, bwVals->intervals->start[h]);
+            uint32_t end = min(bed_end, bwVals->intervals->end[h]);
+            covered += end - start;
+            sum += v * (double) (end - start);
+        }
+        bwVals = bwIteratorNext(bwVals);
+        if (bwVals == NULL) {
+            fprintf(stderr, "[E::score] Error traversing bigWig\n");
+            return 1;
+        }
+    }
+    bwIteratorDestroy(bwVals);
+    if (covered) {
+        mean = sum / (double) covered;
+        mean0 = sum / (double) size;
+    }
+    const char *name = c->bed->names[item->namei];
+    if (c->stat == NONE) {
+        fprintf(c->fout, "%s\t%u\t%u\t%g\t%g\t%g\t%g\t%g\n", name, size, covered, sum, mean0, mean, min_val, max_val);
+    } else if (c->stat == SIZE || c->stat == COVERED) {
+        fprintf(c->fout, "%s\t%u\t%u\t%s\t%u\t%c\n", chromName, bed_start, bed_end, name,
+                c->stat == SIZE ? size : covered, item->strand);
+    } else {
+        double v = c->stat == SUM ? sum : c->stat == MEAN0 ? mean0 : c->stat == MEAN ? mean
+                 : c->stat == MIN ? min_val : max_val;
+        fprintf(c->fout, "%s\t%u\t%u\t%s\t%g\t%c\n", chromName, bed_start, bed_end, name, v, item->strand);
+    }
+    return 0;
+}
+
 static int score(int argc, char **argv) {
     if (argc == 1) {
         fprintf(stderr, "[E::score] No arguments provided\n");
@@ -1106,9 +1332,11 @@ static int score(int argc, char **argv) {
     }
     char *in_path = NULL, *bedfn = NULL, *outfn = NULL, *bedStatString = NULL;
     enum BWSTAT bedStat = NONE;
+    bool keep_order = false;
     int opt;
-    while ((opt = getopt(argc, argv, "i:b:o:B:h")) != -1) {
+    while ((opt = getopt(argc, argv, "i:b:o:B:kh")) != -1) {
         switch (opt) {
+            case 'k': keep_order = true; break;
             case 'i': in_path = optarg; break;
             case 'b': bedfn = optarg; break;
             case 'o': outfn = optarg; break;
@@ -1155,61 +1383,9 @@ static int score(int argc, char **argv) {
         fputs("name\tsize\tcovered\tsum\tmean0\tmean\tmin\tmax\n", fout);
     }
 
-    int64_t nranges = 0;
-    for (int64_t i = 0; i < bw->cl->nKeys; i++) {
-        char *chromName = bw->cl->chrom[i];
-        khint_t k = kh_get(bedHash, bed->data, chromName);
-        if (k == kh_end(bed->data)) continue;
-        bedList_t *b = &kh_val(bed->data, k);
-        for (int j = 0; j < b->n; j++) {
-            nranges++;
-            uint32_t bed_start = b->a[j].beg, bed_end = b->a[j].end;
-            uint32_t size = bed_end - bed_start, covered = 0;
-            double sum = 0, mean0 = (double) NAN, mean = (double) NAN, min_val = (double) NAN, max_val = (double) NAN;
-            bool first = true;
-            bwOverlapIterator_t *bwVals = bwOverlappingIntervalsIterator(bw, chromName, bed_start, bed_end, BW_ITERATOR_CHUNKS);
-            if (bwVals == NULL) {
-                fprintf(stderr, "[E::score] Error traversing bigWig\n");
-                return EXIT_FAILURE;
-            }
-            while (bwVals->data) {
-                for (int64_t h = 0; h < bwVals->intervals->l; h++) {
-                    double v = (double) bwVals->intervals->value[h];
-                    if (first) {
-                        max_val = min_val = v;
-                        first = false;
-                    }
-                    min_val = min(min_val, v);
-                    max_val = max(max_val, v);
-                    uint32_t start = max(bed_start, bwVals->intervals->start[h]);
-                    uint32_t end = min(bed_end, bwVals->intervals->end[h]);
-                    covered += end - start;
-                    sum += v * (double) (end - start);
-                }
-                bwVals = bwIteratorNext(bwVals);
-                if (bwVals == NULL) {
-                    fprintf(stderr, "[E::score] Error traversing bigWig\n");
-                    return EXIT_FAILURE;
-                }
-            }
-            bwIteratorDestroy(bwVals);
-            if (covered) {
-                mean = sum / (double) covered;
-                mean0 = sum / (double) size;
-            }
-            const char *name = bed->names[b->a[j].namei];
-            if (bedStat == NONE) {
-                fprintf(fout, "%s\t%u\t%u\t%g\t%g\t%g\t%g\t%g\n", name, size, covered, sum, mean0, mean, min_val, max_val);
-            } else if (bedStat == SIZE || bedStat == COVERED) {
-                fprintf(fout, "%s\t%u\t%u\t%s\t%u\t%c\n", chromName, bed_start, bed_end, name,
-                        bedStat == SIZE ? size : covered, b->a[j].strand);
-            } else {
-                double v = bedStat == SUM ? sum : bedStat == MEAN0 ? mean0 : bedStat == MEAN ? mean
-                         : bedStat == MIN ? min_val : max_val;
-                fprintf(fout, "%s\t%u\t%u\t%s\t%g\t%c\n", chromName, bed_start, bed_end, name, v, b->a[j].strand);
-            }
-        }
-    }
+    score_ctx_t ctx = { fout, bed, bedStat };
+    int64_t nranges = bed_visit(bw, bed, keep_order, score_range, &ctx);
+    if (nranges < 0) return EXIT_FAILURE;
     if (!nranges) {
         fprintf(stderr, "[E::score] Found zero valid BED ranges in bigWig\n");
         return EXIT_FAILURE;
@@ -1240,10 +1416,56 @@ static void help_values(void) {
         "    -s    Desired size of ranges, will be resized from the centre\n"
         "    -l    Resize ranges from the left with -s (based on strand)\n"
         "    -r    Resize ranges from the right with -s (based on strand)\n"
+        "    -k    Keep the BED order (default: bigWig chromosome order, then position)\n"
         "    -h    Print this message and exit\n"
         "Positions without signal are 0; positions off the chromosome are nan.\n"
         , BWTK_VERSION, BWTK_YEAR
     );
+}
+
+typedef struct {
+    FILE *fout;
+    bed_t *bed;
+    float *row;
+} values_ctx_t;
+
+static int values_range(bigWigFile_t *bw, int64_t tid, const bedItem_t *item, void *vctx) {
+    values_ctx_t *c = vctx;
+    char *chromName = bw->cl->chrom[tid];
+    uint32_t chromLen = bw->cl->len[tid], size = c->bed->size, beg = item->beg, end = item->end;
+    float *row = c->row;
+    // Ranges clipped at 0 by readBED() are short; the missing bases are off the left end.
+    uint32_t lpad = size - (end - beg);
+    for (uint32_t h = 0; h < size; h++) row[h] = NAN;
+    uint32_t on_chrom_end = min(end, chromLen);
+    if (beg < on_chrom_end) {
+        bwOverlappingIntervals_t *bwVals = bwGetValues(bw, chromName, beg, on_chrom_end, 1);
+        if (bwVals == NULL) {
+            fprintf(stderr, "[E::values] Failed to extract ranges from bigWig: %s:%u-%u\n", chromName, beg, end);
+            return 1;
+        }
+        for (uint32_t h = 0; h < bwVals->l; h++) {
+            row[lpad + h] = isnan(bwVals->value[h]) ? 0.0f : bwVals->value[h];
+        }
+        bwDestroyOverlappingIntervals(bwVals);
+    }
+    if (item->strand == '-') {
+        for (uint32_t lo = 0, hi = size; lo + 1 < hi; lo++, hi--) {
+            float tmp = row[lo];
+            row[lo] = row[hi - 1];
+            row[hi - 1] = tmp;
+        }
+    }
+    fputs(c->bed->names[item->namei], c->fout);
+    for (uint32_t h = 0; h < size; h++) {
+        if (isnan(row[h])) {
+            fputs("\tnan", c->fout);
+        } else {
+            fprintf(c->fout, "\t%g", (double) row[h]);
+        }
+    }
+    fputc('\n', c->fout);
+    return 0;
 }
 
 static int values(int argc, char **argv) {
@@ -1258,10 +1480,11 @@ static int values(int argc, char **argv) {
     }
     char *in_path = NULL, *bedfn = NULL, *outfn = NULL;
     int size = 0;
-    bool left = false, right = false;
+    bool left = false, right = false, keep_order = false;
     int opt;
-    while ((opt = getopt(argc, argv, "i:b:o:s:lrh")) != -1) {
+    while ((opt = getopt(argc, argv, "i:b:o:s:lrkh")) != -1) {
         switch (opt) {
+            case 'k': keep_order = true; break;
             case 'i': in_path = optarg; break;
             case 'b': bedfn = optarg; break;
             case 'o': outfn = optarg; break;
@@ -1319,52 +1542,11 @@ static int values(int argc, char **argv) {
     fputc('\n', fout);
 
     // One output row (flipped for '-' strand); NAN marks positions off the chromosome.
-    float *row = alloc(sizeof(float) * max(bed->size, 1));
-    int64_t nranges = 0;
-    for (int64_t i = 0; i < bw->cl->nKeys; i++) {
-        char *chromName = bw->cl->chrom[i];
-        uint32_t chromLen = bw->cl->len[i];
-        khint_t k = kh_get(bedHash, bed->data, chromName);
-        if (k == kh_end(bed->data)) continue;
-        bedList_t *b = &kh_val(bed->data, k);
-        // TODO: Lots of malloc()/free() in this libBigWig code, could be improved
-        for (int j = 0; j < b->n; j++) {
-            nranges++;
-            uint32_t beg = b->a[j].beg, end = b->a[j].end;
-            // Ranges clipped at 0 by readBED() are short; the missing bases are off the left end.
-            uint32_t lpad = bed->size - (end - beg);
-            for (uint32_t h = 0; h < bed->size; h++) row[h] = NAN;
-            uint32_t on_chrom_end = min(end, chromLen);
-            if (beg < on_chrom_end) {
-                bwOverlappingIntervals_t *bwVals = bwGetValues(bw, chromName, beg, on_chrom_end, 1);
-                if (bwVals == NULL) {
-                    fprintf(stderr, "[E::values] Failed to extract ranges from bigWig: %s:%u-%u\n", chromName, beg, end);
-                    return EXIT_FAILURE;
-                }
-                for (uint32_t h = 0; h < bwVals->l; h++) {
-                    row[lpad + h] = isnan(bwVals->value[h]) ? 0.0f : bwVals->value[h];
-                }
-                bwDestroyOverlappingIntervals(bwVals);
-            }
-            if (b->a[j].strand == '-') {
-                for (uint32_t lo = 0, hi = bed->size; lo + 1 < hi; lo++, hi--) {
-                    float tmp = row[lo];
-                    row[lo] = row[hi - 1];
-                    row[hi - 1] = tmp;
-                }
-            }
-            fputs(bed->names[b->a[j].namei], fout);
-            for (uint32_t h = 0; h < bed->size; h++) {
-                if (isnan(row[h])) {
-                    fputs("\tnan", fout);
-                } else {
-                    fprintf(fout, "\t%g", (double) row[h]);
-                }
-            }
-            fputc('\n', fout);
-        }
-    }
-    free(row);
+    // TODO: Lots of malloc()/free() in this libBigWig code, could be improved
+    values_ctx_t ctx = { fout, bed, alloc(sizeof(float) * max(bed->size, 1)) };
+    int64_t nranges = bed_visit(bw, bed, keep_order, values_range, &ctx);
+    if (nranges < 0) return EXIT_FAILURE;
+    free(ctx.row);
     if (!nranges) {
         fprintf(stderr, "[E::values] Found zero valid BED ranges in bigWig\n");
         return EXIT_FAILURE;
@@ -1385,16 +1567,26 @@ static int values(int argc, char **argv) {
 
 // chromsizes ------------------------------------------------------------------
 
-// TODO: Either add an option to sort by name/length or do it by default
 static void help_chromsizes(void) {
     printf(
         "bwtk v%s  Copyright (C) %s  Benjamin Jean-Marie Tremblay\n"
         "bwtk chroms [options] -i <file.bw> -o <chrom.sizes>\n"
         "    -i    Input bigWig\n"
         "    -o    Output chrom.sizes file (use '-' for stdout)\n"
+        "    -s    Sort by 'name' (like sort -k1,1) or 'size' (largest first) [bigWig order]\n"
         "    -h    Print this message and exit\n"
         , BWTK_VERSION, BWTK_YEAR
     );
+}
+
+static const chromList_t *SORT_CL;
+static int cmp_chrom_name(const void *a, const void *b) {
+    return strcmp(SORT_CL->chrom[*(const int64_t *) a], SORT_CL->chrom[*(const int64_t *) b]);
+}
+static int cmp_chrom_size(const void *a, const void *b) {
+    uint32_t x = SORT_CL->len[*(const int64_t *) a], y = SORT_CL->len[*(const int64_t *) b];
+    if (x != y) return x < y ? 1 : -1;
+    return cmp_chrom_name(a, b);
 }
 
 static int chromsizes(int argc, char **argv) {
@@ -1408,11 +1600,12 @@ static int chromsizes(int argc, char **argv) {
         return EXIT_FAILURE;
     }
     int opt;
-    char *in_path = NULL, *outfn = NULL;
-    while ((opt = getopt(argc, argv, "i:o:h")) != -1) {
+    char *in_path = NULL, *outfn = NULL, *sort_by = NULL;
+    while ((opt = getopt(argc, argv, "i:o:s:h")) != -1) {
         switch (opt) {
             case 'i': in_path = optarg; break;
             case 'o': outfn = optarg; break;
+            case 's': sort_by = optarg; break;
             case 'h':
                 help_chromsizes();
                 return EXIT_SUCCESS;
@@ -1428,13 +1621,24 @@ static int chromsizes(int argc, char **argv) {
         fprintf(stderr, "[E::chroms] Missing -o\n");
         return EXIT_FAILURE;
     }
+    if (sort_by != NULL && strcmp(sort_by, "name") != 0 && strcmp(sort_by, "size") != 0) {
+        fprintf(stderr, "[E::chroms] -s must be 'name' or 'size'\n");
+        return EXIT_FAILURE;
+    }
     bigWigFile_t *bw = open_bw_input(in_path, "chroms");
     if (bw == NULL) return EXIT_FAILURE;
     FILE *fout = open_text_output(outfn, "chroms");
     if (fout == NULL) return EXIT_FAILURE;
-    for (int64_t i = 0; i < bw->cl->nKeys; i++) {
-        fprintf(fout, "%s\t%"PRIu32"\n", bw->cl->chrom[i], bw->cl->len[i]);
+    int64_t *order = alloc(sizeof(int64_t) * bw->cl->nKeys);
+    for (int64_t i = 0; i < bw->cl->nKeys; i++) order[i] = i;
+    if (sort_by != NULL) {
+        SORT_CL = bw->cl;
+        qsort(order, bw->cl->nKeys, sizeof(int64_t), sort_by[1] == 'a' ? cmp_chrom_name : cmp_chrom_size);
     }
+    for (int64_t i = 0; i < bw->cl->nKeys; i++) {
+        fprintf(fout, "%s\t%"PRIu32"\n", bw->cl->chrom[order[i]], bw->cl->len[order[i]]);
+    }
+    free(order);
     bwClose(bw);
     bwCleanup();
     if (fclose(fout) != 0) {
@@ -1463,7 +1667,35 @@ static void help_merge(void) {
     );
 }
 
-#define BW_MERGE_CHUNK_SIZE 1000000
+// Walks one input's intervals on a chromosome, in order.
+typedef struct {
+    bwOverlapIterator_t *it;
+    uint32_t i;
+    bool done;
+} merge_cursor_t;
+
+#define CUR_START(c) ((c)->it->intervals->start[(c)->i])
+#define CUR_END(c) ((c)->it->intervals->end[(c)->i])
+#define CUR_VAL(c) ((c)->it->intervals->value[(c)->i])
+
+// Move past empty batches until the cursor points at an interval or is done. Returns nonzero on error.
+static int cursor_fill(merge_cursor_t *c) {
+    while (!c->done && c->i >= c->it->intervals->l) {
+        c->it = bwIteratorNext(c->it);
+        if (c->it == NULL) return 1;
+        c->i = 0;
+        if (!c->it->data) c->done = true;
+    }
+    return 0;
+}
+
+static int cursor_open(merge_cursor_t *c, bigWigFile_t *bw, char *chrom, const uint32_t len) {
+    c->it = bwOverlappingIntervalsIterator(bw, chrom, 0, len, BW_ITERATOR_CHUNKS);
+    if (c->it == NULL) return 1;
+    c->i = 0;
+    c->done = !c->it->data;
+    return cursor_fill(c);
+}
 
 // Chromosomes present in every input, in the first input's order (shortest length wins).
 static chromSizes_t *consensusChroms(bigWigFile_t **bw_in, const int n_bw) {
@@ -1559,10 +1791,6 @@ static int merge(int argc, char **argv) {
         fprintf(stderr, "[E::merge] Expected at least two input bigWigs\n");
         return EXIT_FAILURE;
     }
-    if (n_bw > UINT16_MAX) {
-        fprintf(stderr, "[E::merge] Too many input bigWigs (max %d)\n", UINT16_MAX);
-        return EXIT_FAILURE;
-    }
     bigWigFile_t **bw_in = alloc(sizeof(*bw_in) * n_bw);
     for (int i = 0; i < n_bw; i++) {
         bw_in[i] = open_bw_input(argv[optind + i], "merge");
@@ -1575,82 +1803,58 @@ static int merge(int argc, char **argv) {
     if (output_open(&out, "merge", outfn, bg)) return EXIT_FAILURE;
     if (output_write_header(&out, cs->chroms, cs->sizes, cs->n)) goto merge_fail;
 
+    // Sweep each chromosome from one interval boundary to the next, so each segment is aggregated once.
     ranges_t *ranges = ranges_new();
-    uint32_t max_len = cs->sizes[0];
-    for (int i = 1; i < cs->n; i++) {
-        max_len = max(max_len, cs->sizes[i]);
-    }
-    const uint32_t chunkSize = max(min(max_len, BW_MERGE_CHUNK_SIZE), 1);
-    float *values = alloc(sizeof(float) * chunkSize);
-    /* covered[i] = number of input files that had data at position chunkStart+i */
-    uint16_t *covered = alloc(sizeof(uint16_t) * chunkSize);
+    merge_cursor_t *cur = alloc(sizeof(merge_cursor_t) * n_bw);
     for (int i = 0; i < cs->n; i++) {
-        uint32_t covBases = 0;
-        while (covBases < cs->sizes[i]) {
-            memset(values, 0, sizeof(float) * chunkSize);
-            memset(covered, 0, sizeof(uint16_t) * chunkSize);
-            const uint32_t chunkStart = covBases;
-            covBases = min(covBases + chunkSize, cs->sizes[i]);
-            const uint32_t chunkEnd = covBases;
-            const uint32_t chunkLen = chunkEnd - chunkStart;
+        const uint32_t len = cs->sizes[i];
+        for (int j = 0; j < n_bw; j++) {
+            if (cursor_open(&cur[j], bw_in[j], cs->chroms[i], len)) {
+                fprintf(stderr, "[E::merge] Error traversing bigWig\n");
+                goto merge_fail;
+            }
+        }
+        uint32_t pos = 0;
+        while (pos < len) {
+            uint32_t next = len;
+            int k = 0;
+            float acc = 0.0f;
             for (int j = 0; j < n_bw; j++) {
-                bwOverlapIterator_t *bwIt = bwOverlappingIntervalsIterator(bw_in[j], cs->chroms[i], chunkStart, chunkEnd, BW_ITERATOR_CHUNKS);
-                if (bwIt == NULL) {
-                    fprintf(stderr, "[E::merge] Error traversing bigWig\n");
-                    goto merge_fail;
-                }
-                while (bwIt->data) {
-                    for (int64_t h = 0; h < bwIt->intervals->l; h++) {
-                        const uint32_t intStart = max(bwIt->intervals->start[h], chunkStart);
-                        const uint32_t intEnd = min(bwIt->intervals->end[h], chunkEnd);
-                        const float v = bwIt->intervals->value[h];
-                        for (uint32_t ci = intStart - chunkStart; ci < intEnd - chunkStart; ci++) {
-                            if (take_max) {
-                                values[ci] = covered[ci] ? max(values[ci], v) : v;
-                            } else if (take_min) {
-                                values[ci] = covered[ci] ? min(values[ci], v) : v;
-                            } else {
-                                /* sum, or mean (divided by the coverage below) */
-                                values[ci] += v;
-                            }
-                            covered[ci]++;
-                        }
-                    }
-                    bwIt = bwIteratorNext(bwIt);
-                    if (bwIt == NULL) {
+                merge_cursor_t *c = &cur[j];
+                while (!c->done && CUR_END(c) <= pos) {
+                    c->i++;
+                    if (cursor_fill(c)) {
                         fprintf(stderr, "[E::merge] Error traversing bigWig\n");
                         goto merge_fail;
                     }
                 }
-                bwIteratorDestroy(bwIt);
-            }
-            for (uint32_t j = 0; j < chunkLen; j++) {
-                if (!zero_pad && covered[j] == 0) continue;
-                if (!take_max && !take_min && !sum_only) {
-                    values[j] /= zero_pad ? (float) n_bw : (float) covered[j];
+                if (c->done) continue;
+                if (CUR_START(c) > pos) {
+                    next = min(next, CUR_START(c));
+                    continue;
                 }
-                /* zero_pad with min/max: uncovered inputs contribute 0 */
-                if (zero_pad && covered[j] < (uint16_t) n_bw) {
-                    if (take_min) values[j] = min(values[j], 0.0f);
-                    else if (take_max) values[j] = max(values[j], 0.0f);
-                }
-                values[j] = apply_transform(&tf, values[j]);
+                next = min(next, CUR_END(c));
+                const float v = CUR_VAL(c);
+                if (take_max) acc = k ? max(acc, v) : v;
+                else if (take_min) acc = k ? min(acc, v) : v;
+                else acc += v;
+                k++;
             }
-            for (uint32_t j = 0; j < chunkLen; j++) {
-                if (!zero_pad && covered[j] == 0) continue;
-                uint32_t run_end = j + 1;
-                while (run_end < chunkLen && (zero_pad || covered[run_end] > 0)
-                        && same_val(values[run_end], values[j])) {
-                    run_end++;
+            if (k || zero_pad) {
+                if (!take_max && !take_min && !sum_only) acc /= zero_pad ? (float) n_bw : (float) k;
+                // zero_pad with min/max: inputs without data contribute 0
+                if (zero_pad && k < n_bw) {
+                    if (take_min) acc = min(acc, 0.0f);
+                    else if (take_max) acc = max(acc, 0.0f);
                 }
-                ranges_push(&out, ranges, cs->chroms[i], chunkStart + j, chunkStart + run_end, values[j]);
-                j = run_end - 1;
+                ranges_push(&out, ranges, cs->chroms[i], pos, next, apply_transform(&tf, acc));
             }
+            pos = next;
         }
+        for (int j = 0; j < n_bw; j++) bwIteratorDestroy(cur[j].it);
     }
     ranges_flush(&out, ranges);
-    free(covered);
-    free(values);
+    free(cur);
 
     if (output_close(&out)) return EXIT_FAILURE;
     transform_report(&tf, "merge");
@@ -1670,7 +1874,22 @@ merge_fail:
 
 // bg2bw -----------------------------------------------------------------------
 
-#define PRESET_GENOMES  "tair10"
+typedef struct {
+    const char *name;
+    int n;
+    const char * const *ensembl, * const *ucsc;
+    const uint32_t *sizes;
+} preset_t;
+
+// To add a preset genome, add a file to src/chromsizes/ and list it here.
+#include "chromsizes/tair10.c"
+#include "chromsizes/tair12.c"
+#include "chromsizes/hg38.c"
+#include "chromsizes/mm10.c"
+#include "chromsizes/dm6.c"
+static const preset_t *PRESETS[] = { &preset_tair10, &preset_tair12, &preset_hg38, &preset_mm10, &preset_dm6 };
+#define N_PRESETS ((int) (sizeof(PRESETS) / sizeof(PRESETS[0])))
+#define PRESET_GENOMES  "tair10, tair12, hg38, mm10, dm6"
 
 static void help_bg2bw(void) {
     printf(
@@ -1678,7 +1897,7 @@ static void help_bg2bw(void) {
         "bwtk bg2bw [options] -g <chrom.sizes> -i <file.bedGraph[.gz]> -o <file.bw>\n"
         "    -i    Input bedGraph (can be gzipped), use '-' for stdin\n"
         "    -o    Output bigWig\n"
-        "    -g    Genome chrom.sizes or genome.fa.fai file\n"
+        "    -g    Genome chrom.sizes or genome.fa.fai file, or a bigWig to copy them from\n"
         "    -p    Use a preset genome instead of -g [%s]\n"
         "    -u    When using -p, use UCSC-style names (default: Ensembl)\n"
         "    -S    Ignore chromosomes found in bedGraph but not chrom.sizes\n"
@@ -1725,27 +1944,28 @@ static chromSizes_t *readChromSizes(gzFile cs) {
     return chromSizes;
 }
 
-static void copyStrings(const char **source, char **dest, const int n) {
-    for (int i = 0; i < n; i++) {
-        dest[i] = strdup(source[i]);
-    }
-}
-
-static void copyInts(const uint32_t *source, uint32_t *dest, const int n) {
-    for (int i = 0; i < n; i++) {
-        dest[i] = source[i];
-    }
-}
-
 static chromSizes_t *chromSizesFromPreset(const char *preset, const bool ucsc) {
-    chromSizes_t *chromSizes = alloc(sizeof(chromSizes_t));
-    if (strcmp(preset, "tair10") == 0) {
-#include "chromsizes/tair10.c"
-    } else {
-        fprintf(stderr, "[E::chromSizesFromPreset] Unknown preset genome '%s'\n", preset);
-        free(chromSizes);
-        return NULL;
+    for (int i = 0; i < N_PRESETS; i++) {
+        const preset_t *p = PRESETS[i];
+        if (strcmp(preset, p->name) != 0) continue;
+        chromSizes_t *chromSizes = alloc(sizeof(chromSizes_t));
+        for (int j = 0; j < p->n; j++) {
+            addChromSize(chromSizes, ucsc ? p->ucsc[j] : p->ensembl[j], p->sizes[j]);
+        }
+        return chromSizes;
     }
+    fprintf(stderr, "[E::chromSizesFromPreset] Unknown preset genome '%s' (available: %s)\n", preset, PRESET_GENOMES);
+    return NULL;
+}
+
+static chromSizes_t *chromSizesFromBigWig(char *path) {
+    bigWigFile_t *bw = open_bw_input(path, "bg2bw");
+    if (bw == NULL) return NULL;
+    chromSizes_t *chromSizes = alloc(sizeof(chromSizes_t));
+    for (int64_t i = 0; i < bw->cl->nKeys; i++) {
+        addChromSize(chromSizes, bw->cl->chrom[i], bw->cl->len[i]);
+    }
+    bwClose(bw);
     return chromSizes;
 }
 
@@ -1753,6 +1973,10 @@ static int bg2bw(int argc, char **argv) {
     if (argc == 1) {
         fprintf(stderr, "[E::bg2bw] No arguments provided\n");
         help_bg2bw();
+        return EXIT_FAILURE;
+    }
+    if (bwInit(1<<17) != 0) {
+        fprintf(stderr, "[E::bg2bw] Unable to init curl buffer\n");
         return EXIT_FAILURE;
     }
     int opt;
@@ -1797,6 +2021,8 @@ static int bg2bw(int argc, char **argv) {
     chromSizes_t *chromSizes;
     if (preset != NULL) {
         chromSizes = chromSizesFromPreset(preset, ucsc);
+    } else if (bwIsBigWig(cs_path, NULL)) {
+        chromSizes = chromSizesFromBigWig(cs_path);
     } else {
         gzFile cs = gzopen(cs_path, "r");
         if (cs == NULL) {
@@ -1906,6 +2132,7 @@ static int bg2bw(int argc, char **argv) {
     ranges_free(ranges);
     freeChromSizes(chromSizes);
     kh_destroy(str_m, bgChroms);
+    bwCleanup();
 
     return EXIT_SUCCESS;
 

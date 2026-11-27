@@ -52,13 +52,17 @@ There are three subcommands relating to creating bigWigs:
 
 The only differences between `adjust` and `merge` are that `adjust` works on a single input file and allows for subsetting the output, and `merge` works on more than one input file but has no subsetting option.
 
+`adjust` can also drop regions instead of keeping them (`-b` with `-v`, e.g. for blacklists), average scores into fixed-size windows (`-w`), and scale scores to a given total signal (`-N`). For `bg2bw`, chromosome sizes can come from a chrom.sizes file, an existing bigWig (both with `-g`), or one of the preset genomes (`-p`: tair10, tair12, hg38, mm10 and dm6, primary chromosomes only).
+
 ### Data extraction
 
 As well as three subcommands which create non-bigWig outputs:
 
 - `values`: Extract single base-resolution range scores
 - `score`: Calculate summary information of range scores
-- `chroms`: Retrieve chromosome names and sizes
+- `chroms`: Retrieve chromosome names and sizes (optionally sorted by name or size with `-s`)
+
+By default `values` and `score` print ranges in the order of the chromosomes in the bigWig (and by position within each), but `-k` keeps the order of the BED file instead.
 
 ## Example usage: converting a bedGraph and reducing the file size
 

@@ -17,19 +17,9 @@
  *
  */
 
-// To add additional preset genomes, simply copy this file into a new one
-// inside src/chromsizes/, modify the values, and modify the chromSizesFromPreset()
-// function inside src/bwtk.c to check for user input & #include the new file.
+// TAIR10 chromosomes
 
-chromSizes->n = 7;
-initChromSizes(chromSizes, chromSizes->n);
-if (!ucsc) {
-    const char *chroms[] = { "1", "2", "3", "4", "5", "Mt", "Pt" };
-    copyStrings(chroms, chromSizes->chroms, chromSizes->n);
-} else {
-    const char *chroms[] = { "chr1", "chr2", "chr3", "chr4", "chr5", "chrM", "chrC" };
-    copyStrings(chroms, chromSizes->chroms, chromSizes->n);
-}
-const uint32_t sizes[] = { 30427671, 19698289, 23459830, 18585056, 26975502, 366924, 154478 };
-copyInts(sizes, chromSizes->sizes, chromSizes->n);
-
+static const char * const tair10_ensembl[] = { "1", "2", "3", "4", "5", "Mt", "Pt" };
+static const char * const tair10_ucsc[] = { "chr1", "chr2", "chr3", "chr4", "chr5", "chrM", "chrC" };
+static const uint32_t tair10_sizes[] = { 30427671, 19698289, 23459830, 18585056, 26975502, 366924, 154478 };
+static const preset_t preset_tair10 = { "tair10", 7, tair10_ensembl, tair10_ucsc, tair10_sizes };
