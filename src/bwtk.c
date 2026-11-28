@@ -34,7 +34,7 @@
 #include "kseq.h"
 #include "khash.h"
 
-#define BWTK_VERSION "1.8.2"
+#define BWTK_VERSION "1.9.0"
 #define BWTK_YEAR "2026"
 
 // common ----------------------------------------------------------------------

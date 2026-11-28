@@ -1,5 +1,5 @@
-CHANGES IN DEVELOPMENT VERSION
-------------------------------
+CHANGES IN VERSION 1.9.0 (2026-11-28)
+--------------------------------------
 
 * Fixed `values` putting the nan padding on the wrong side of minus-strand
   rows when a resized range was clipped at the start of a chromosome.
