@@ -73,7 +73,8 @@ CHANGES IN DEVELOPMENT VERSION
 * Writing bigWigs is about 3x faster (`bg2bw`, `adjust` and `merge` on a
   100 MB bigWig went from 17-19 s to 6 s), since the bundled libBigWig now
   also compresses with libdeflate (level 4). The files come out a few
-  percent smaller as well, and the data and zoom levels are unchanged.
+  percent smaller as well, and the compression doesn't change the data or
+  zoom levels.
 
 * Genomes with many chromosomes or scaffolds are much faster: the bundled
   libBigWig looked up chromosome names with a linear search for every query
@@ -85,8 +86,19 @@ CHANGES IN DEVELOPMENT VERSION
   step through every base of each overlapping interval, e.g. 1.25 s vs
   0.05 s for 20k ranges on 100 kb intervals).
 
-* Building the zoom levels when closing a bigWig is about 20% faster, with
-  identical output.
+* Writing bigWigs is faster again (on the same 100 MB bigWig, `bg2bw` went
+  from 5.3 s to 3.8 s, and `adjust` and `merge` are about 25% faster). The
+  bundled libBigWig now builds the zoom levels as the data is written,
+  instead of reading all of it back in when closing the file, and each zoom
+  level is made from the one below it rather than from the data. The zoom
+  records are still exact, though in the coarser levels their boundaries
+  can differ a little from before. (The zoom sizes are also now picked from
+  roughly the first 175k intervals, so for files whose interval widths
+  change a lot partway through they can be up to 2x off from before.)
+  `bg2bw` also reads each bedGraph line in a single pass.
+
+* Fixed a crash when closing a bigWig whose intervals are very long on
+  average (over 268 Mb), which now just gets no zoom levels.
 
 * Fixed the maximum value stored in the bigWig header, which was wrong for
   constant or all-negative data, or whenever the first value was the

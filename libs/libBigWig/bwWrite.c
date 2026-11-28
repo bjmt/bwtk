@@ -332,6 +332,8 @@ error:
  * TODO:
  *     The buffer size and compression sz need to be determined elsewhere (and p and compressP filled in!)
  */
+static void zoomAddBlock(bigWigFile_t *fp);
+
 static int flushBuffer(bigWigFile_t *fp) {
     bwWriteBuffer_t *wb = fp->writeBuffer;
     uLongf sz = wb->compressPsz;
@@ -362,6 +364,8 @@ static int flushBuffer(bigWigFile_t *fp) {
         return 7;
     }
     if(!memcpy((char*)wb->p+22, &nItems, sizeof(uint16_t))) return 8;
+
+    if(fp->hdr->nLevels) zoomAddBlock(fp);
 
     if(sz) {
         //compress
@@ -827,39 +831,111 @@ int writeIndex(bigWigFile_t *fp) {
     return 0;
 }
 
-//The first zoom level has a resolution of 4x mean entry size
-//This may or may not produce the requested number of zoom levels
-int makeZoomLevels(bigWigFile_t *fp) {
-    uint32_t meanBinSize, i;
-    uint32_t multiplier = 4, zoom = 10, maxZoom = 0;
-    uint16_t nLevels = 0;
+//Data blocks kept uncompressed until the zoom sizes are picked from the mean interval width so far.
+#define ZOOM_HOLD_BLOCKS 64
+//Coarser levels built beyond the requested number, in case the mean width grows after the sizes are picked.
+#define ZOOM_SPARE_LEVELS 4
 
-    meanBinSize = ((double) fp->writeBuffer->runningWidthSum)/(fp->writeBuffer->nEntries);
-    //In reality, one level is skipped
-    meanBinSize *= 4;
+/// @cond SKIP
+//Zoom levels are built while the data is written: level 0 from each data block, every other level from the one below it.
+struct bwZoomBuilder_t {
+    int state; //0: holding blocks, 1: building, 2: give up and read the data back in bwFinalize()
+    uint32_t nWanted; //The number of zoom levels requested
+    uint32_t first; //The first built level that gets written
+    uint32_t nHeld, fed, lastTid, lastStart;
+    void *held[ZOOM_HOLD_BLOCKS];
+    double *sum, *sumsq; //Of the last record of each level
+};
+/// @endcond
+
+void bwDestroyZoomBuilder(bwWriteBuffer_t *wb) {
+    struct bwZoomBuilder_t *z = wb->zoom;
+    uint32_t i;
+    if(!z) return;
+    for(i=0; i<z->nHeld; i++) free(z->held[i]);
+    free(z->sum);
+    free(z->sumsq);
+    free(z);
+    wb->zoom = NULL;
+}
+
+//The first zoom level's size (16x the mean interval width, at least 10, at most the largest chromosome), or 0 for no zoom levels
+static uint32_t zoomBaseSize(bigWigFile_t *fp) {
+    uint32_t zoom = 10, maxZoom = 0;
+    double mean;
+    int64_t i;
+    if(!fp->writeBuffer->nEntries) return 0;
+    mean = ((double) fp->writeBuffer->runningWidthSum)/(fp->writeBuffer->nEntries);
     //N.B., we must ALWAYS check that the zoom doesn't overflow a uint32_t!
-    if(((uint32_t)-1)>>2 < meanBinSize) return 0; //No zoom levels!
-    if(meanBinSize*4 > zoom) zoom = multiplier*meanBinSize;
-
-    fp->hdr->zoomHdrs = calloc(1, sizeof(bwZoomHdr_t));
-    if(!fp->hdr->zoomHdrs) return 1;
-    fp->hdr->zoomHdrs->level = malloc(fp->hdr->nLevels * sizeof(uint32_t));
-    fp->hdr->zoomHdrs->dataOffset = calloc(fp->hdr->nLevels, sizeof(uint64_t));
-    fp->hdr->zoomHdrs->indexOffset = calloc(fp->hdr->nLevels, sizeof(uint64_t));
-    fp->hdr->zoomHdrs->idx = calloc(fp->hdr->nLevels, sizeof(bwRTree_t*));
-    if(!fp->hdr->zoomHdrs->level) return 2;
-    if(!fp->hdr->zoomHdrs->dataOffset) return 3;
-    if(!fp->hdr->zoomHdrs->indexOffset) return 4;
-    if(!fp->hdr->zoomHdrs->idx) return 5;
-
+    if(mean >= 268435456.0) return 0;
+    if(16*(uint32_t) mean > zoom) zoom = 16*(uint32_t) mean;
     //There's no point in having a zoom level larger than the largest chromosome
-    //This will none the less allow at least one zoom level, which is generally needed for IGV et al.
     for(i=0; i<fp->cl->nKeys; i++) {
         if(fp->cl->len[i] > maxZoom) maxZoom = fp->cl->len[i];
     }
     if(zoom > maxZoom) zoom = maxZoom;
+    return zoom;
+}
 
-    for(i=0; i<fp->hdr->nLevels; i++) {
+//Free everything made by makeZoomLevels()
+static void freeZoomLevels(bigWigFile_t *fp) {
+    bwWriteBuffer_t *wb = fp->writeBuffer;
+    bwZoomBuffer_t *zb, *next;
+    uint32_t i;
+    if(wb->firstZoomBuffer) {
+        for(i=0; i<fp->hdr->nLevels; i++) {
+            for(zb = wb->firstZoomBuffer[i]; zb; zb = next) {
+                next = zb->next;
+                free(zb->p);
+                free(zb);
+            }
+        }
+        free(wb->firstZoomBuffer);
+    }
+    free(wb->lastZoomBuffer);
+    free(wb->nNodes);
+    wb->firstZoomBuffer = wb->lastZoomBuffer = NULL;
+    wb->nNodes = NULL;
+    if(fp->hdr->zoomHdrs) {
+        free(fp->hdr->zoomHdrs->level);
+        free(fp->hdr->zoomHdrs->dataOffset);
+        free(fp->hdr->zoomHdrs->indexOffset);
+        if(fp->hdr->zoomHdrs->idx) {
+            for(i=0; i<fp->hdr->nLevels; i++) {
+                if(fp->hdr->zoomHdrs->idx[i]) bwDestroyIndex(fp->hdr->zoomHdrs->idx[i]);
+            }
+            free(fp->hdr->zoomHdrs->idx);
+        }
+        free(fp->hdr->zoomHdrs);
+        fp->hdr->zoomHdrs = NULL;
+    }
+    fp->hdr->nLevels = 0;
+    if(wb->zoom) {
+        free(wb->zoom->sum);
+        free(wb->zoom->sumsq);
+        wb->zoom->sum = wb->zoom->sumsq = NULL;
+    }
+}
+
+//Set up to nWanted zoom levels, each 4x the size of the last, starting at zoom. Returns 0 on success.
+static int makeZoomLevels(bigWigFile_t *fp, uint32_t zoom, uint32_t nWanted) {
+    uint32_t i, multiplier = 4, maxZoom = 0;
+    uint16_t nLevels = 0;
+    bwWriteBuffer_t *wb = fp->writeBuffer;
+
+    if(nWanted > 65535) nWanted = 65535;
+    fp->hdr->zoomHdrs = calloc(1, sizeof(bwZoomHdr_t));
+    if(!fp->hdr->zoomHdrs) return 1;
+    fp->hdr->zoomHdrs->level = malloc(nWanted * sizeof(uint32_t));
+    fp->hdr->zoomHdrs->dataOffset = calloc(nWanted, sizeof(uint64_t));
+    fp->hdr->zoomHdrs->indexOffset = calloc(nWanted, sizeof(uint64_t));
+    fp->hdr->zoomHdrs->idx = calloc(nWanted, sizeof(bwRTree_t*));
+    if(!fp->hdr->zoomHdrs->level || !fp->hdr->zoomHdrs->dataOffset || !fp->hdr->zoomHdrs->indexOffset || !fp->hdr->zoomHdrs->idx) goto error;
+
+    for(i=0; i<fp->cl->nKeys; i++) {
+        if(fp->cl->len[i] > maxZoom) maxZoom = fp->cl->len[i];
+    }
+    for(i=0; i<nWanted; i++) {
         if(zoom > maxZoom) break; //prevent absurdly large zoom levels
         fp->hdr->zoomHdrs->level[i] = zoom;
         nLevels++;
@@ -868,40 +944,32 @@ int makeZoomLevels(bigWigFile_t *fp) {
     }
     fp->hdr->nLevels = nLevels;
 
-    fp->writeBuffer->firstZoomBuffer = calloc(nLevels,sizeof(bwZoomBuffer_t*));
-    if(!fp->writeBuffer->firstZoomBuffer) goto error;
-    fp->writeBuffer->lastZoomBuffer = calloc(nLevels,sizeof(bwZoomBuffer_t*));
-    if(!fp->writeBuffer->lastZoomBuffer) goto error;
-    fp->writeBuffer->nNodes = calloc(nLevels, sizeof(uint64_t));
+    wb->firstZoomBuffer = calloc(nLevels, sizeof(bwZoomBuffer_t*));
+    wb->lastZoomBuffer = calloc(nLevels, sizeof(bwZoomBuffer_t*));
+    wb->nNodes = calloc(nLevels, sizeof(uint64_t));
+    if(!wb->firstZoomBuffer || !wb->lastZoomBuffer || !wb->nNodes) goto error;
 
-    for(i=0; i<fp->hdr->nLevels; i++) {
-        fp->writeBuffer->firstZoomBuffer[i] = calloc(1, sizeof(bwZoomBuffer_t));
-        if(!fp->writeBuffer->firstZoomBuffer[i]) goto error;
-        fp->writeBuffer->firstZoomBuffer[i]->p = calloc(fp->hdr->bufSize/32, 32);
-        if(!fp->writeBuffer->firstZoomBuffer[i]->p) goto error;
-        fp->writeBuffer->firstZoomBuffer[i]->m = fp->hdr->bufSize;
-        ((uint32_t*)fp->writeBuffer->firstZoomBuffer[i]->p)[0] = 0;
-        ((uint32_t*)fp->writeBuffer->firstZoomBuffer[i]->p)[1] = 0;
-        ((uint32_t*)fp->writeBuffer->firstZoomBuffer[i]->p)[2] = fp->hdr->zoomHdrs->level[i];
-        if(fp->hdr->zoomHdrs->level[i] > fp->cl->len[0]) ((uint32_t*)fp->writeBuffer->firstZoomBuffer[i]->p)[2] = fp->cl->len[0];
-        fp->writeBuffer->lastZoomBuffer[i] =  fp->writeBuffer->firstZoomBuffer[i];
+    for(i=0; i<nLevels; i++) {
+        wb->firstZoomBuffer[i] = calloc(1, sizeof(bwZoomBuffer_t));
+        if(!wb->firstZoomBuffer[i]) goto error;
+        wb->firstZoomBuffer[i]->p = calloc(fp->hdr->bufSize/32, 32);
+        if(!wb->firstZoomBuffer[i]->p) goto error;
+        wb->firstZoomBuffer[i]->m = fp->hdr->bufSize;
+        ((uint32_t*)wb->firstZoomBuffer[i]->p)[2] = fp->hdr->zoomHdrs->level[i];
+        if(fp->hdr->zoomHdrs->level[i] > fp->cl->len[0]) ((uint32_t*)wb->firstZoomBuffer[i]->p)[2] = fp->cl->len[0];
+        wb->lastZoomBuffer[i] = wb->firstZoomBuffer[i];
+    }
+    if(wb->zoom) {
+        wb->zoom->sum = calloc(nLevels, sizeof(double));
+        wb->zoom->sumsq = calloc(nLevels, sizeof(double));
+        if(!wb->zoom->sum || !wb->zoom->sumsq) goto error;
     }
 
     return 0;
 
 error:
-    if(fp->writeBuffer->firstZoomBuffer) {
-        for(i=0; i<fp->hdr->nLevels; i++) {
-            if(fp->writeBuffer->firstZoomBuffer[i]) {
-                if(fp->writeBuffer->firstZoomBuffer[i]->p) free(fp->writeBuffer->firstZoomBuffer[i]->p);
-                free(fp->writeBuffer->firstZoomBuffer[i]);
-            }
-        }
-        free(fp->writeBuffer->firstZoomBuffer);
-    }
-    if(fp->writeBuffer->lastZoomBuffer) free(fp->writeBuffer->lastZoomBuffer);
-    if(fp->writeBuffer->nNodes) free(fp->writeBuffer->lastZoomBuffer);
-    return 6;
+    freeZoomLevels(fp);
+    return 1;
 }
 
 //Given an interval start, calculate the next one at a zoom level
@@ -1032,8 +1100,66 @@ static int compressZoomBuffer(bigWigFile_t *fp, bwZoomBuffer_t *zb) {
     return 0;
 }
 
+static int finishZoomBuffer(bigWigFile_t *fp, uint32_t k, bwZoomBuffer_t *zb);
+
+//Add a finished record of level k-1 to level k (it's never split, so a record can end up a bit shorter than the zoom size). Returns 0 on success.
+static int zoomAddRecord(bigWigFile_t *fp, uint32_t k, const uint32_t *rec) {
+    bwWriteBuffer_t *wb = fp->writeBuffer;
+    struct bwZoomBuilder_t *z = wb->zoom;
+    bwZoomBuffer_t *zb = wb->lastZoomBuffer[k], *nb;
+    const float *recf = (const float*) rec;
+    uint32_t *r;
+    float *rf;
+
+    if(zb->l >= 32) {
+        r = (uint32_t*) zb->p + 8*(zb->l/32-1);
+        rf = (float*) r;
+        if(r[0] == rec[0] && rec[2] <= (uint64_t) r[1] + fp->hdr->zoomHdrs->level[k]) {
+            r[2] = rec[2];
+            r[3] += rec[3];
+            if(rf[4] > recf[4]) rf[4] = recf[4];
+            if(rf[5] < recf[5]) rf[5] = recf[5];
+            z->sum[k] += recf[6];
+            z->sumsq[k] += recf[7];
+            return 0;
+        }
+        rf[6] = z->sum[k];
+        rf[7] = z->sumsq[k];
+        if(zb->l + 32 > zb->m) {
+            nb = calloc(1, sizeof(bwZoomBuffer_t));
+            if(!nb) return 1;
+            nb->m = fp->hdr->bufSize;
+            nb->p = malloc(nb->m);
+            if(!nb->p || finishZoomBuffer(fp, k, zb)) {
+                free(nb->p);
+                free(nb);
+                return 1;
+            }
+            zb->next = nb;
+            wb->lastZoomBuffer[k] = zb = nb;
+            wb->nNodes[k]++;
+        }
+    }
+    memcpy((char*) zb->p + zb->l, rec, 32);
+    z->sum[k] = recf[6];
+    z->sumsq[k] = recf[7];
+    zb->l += 32;
+    return 0;
+}
+
+//A level k buffer is full: add its records to level k+1, then compress it. Returns 0 on success.
+static int finishZoomBuffer(bigWigFile_t *fp, uint32_t k, bwZoomBuffer_t *zb) {
+    uint32_t i;
+    if(k+1 < fp->hdr->nLevels) {
+        for(i=0; i+32 <= zb->l; i+=32) {
+            if(zoomAddRecord(fp, k+1, (uint32_t*) ((char*) zb->p + i))) return 1;
+        }
+    }
+    return compressZoomBuffer(fp, zb);
+}
+
 //Returns 0 on success
-int addIntervalValue(bigWigFile_t *fp, uint64_t *nEntries, double *sum, double *sumsq, bwZoomBuffer_t *buffer, uint32_t itemsPerSlot, uint32_t zoom, uint32_t tid, uint32_t start, uint32_t end, float value) {
+static int addIntervalValue(bigWigFile_t *fp, uint32_t k, uint64_t *nEntries, double *sum, double *sumsq, bwZoomBuffer_t *buffer, uint32_t itemsPerSlot, uint32_t zoom, uint32_t tid, uint32_t start, uint32_t end, float value) {
     bwZoomBuffer_t *newBuffer = NULL;
     uint32_t rv;
 
@@ -1053,7 +1179,7 @@ int addIntervalValue(bigWigFile_t *fp, uint64_t *nEntries, double *sum, double *
             rv = updateInterval(fp, newBuffer, sum, sumsq, zoom, tid, start, end, value);
             if(!rv) goto error;
             //The old buffer is finished, nothing else will be added to it
-            if(compressZoomBuffer(fp, buffer)) goto error;
+            if(finishZoomBuffer(fp, k, buffer)) goto error;
             buffer->next = newBuffer;
             buffer = buffer->next;
             *nEntries += 1;
@@ -1071,80 +1197,191 @@ error:
     return 2;
 }
 
-//Data blocks decompressed at a time when building zoom levels (was 100000, i.e. a whole chromosome).
-#define ZOOM_BLOCKS_PER_ITERATION 64
+//Add an interval to the first zoom level. Returns 0 on success.
+static int zoomAddInterval(bigWigFile_t *fp, uint32_t tid, uint32_t s0, uint32_t e0, float value) {
+    bwWriteBuffer_t *wb = fp->writeBuffer;
+    struct bwZoomBuilder_t *z = wb->zoom;
+    bwZoomBuffer_t *zb = wb->lastZoomBuffer[0];
+    uint32_t size = fp->hdr->zoomHdrs->level[0];
 
-//Get all of the intervals and add them to the appropriate zoomBuffer
-int constructZoomLevels(bigWigFile_t *fp) {
-    bwOverlapIterator_t *it = NULL;
-    double *sum = NULL, *sumsq = NULL;
-    uint32_t i, j, k;
-
-    sum = calloc(fp->hdr->nLevels, sizeof(double));
-    sumsq = calloc(fp->hdr->nLevels, sizeof(double));
-    if(!sum || !sumsq) goto error;
-
-    for(i=0; i<fp->cl->nKeys; i++) {
-        it = bwOverlappingIntervalsIterator(fp, fp->cl->chrom[i], 0, fp->cl->len[i], ZOOM_BLOCKS_PER_ITERATION);
-        if(!it) goto error;
-	while(it->data != NULL){
-	  for(j=0;j<it->intervals->l;j++){
-		for(k=0;k<fp->hdr->nLevels;k++){
-			//Fast path: the interval lies entirely within the current zoom record, so just update it
-			bwZoomBuffer_t *zb = fp->writeBuffer->lastZoomBuffer[k];
-			uint32_t size = fp->hdr->zoomHdrs->level[k], s0 = it->intervals->start[j], e0 = it->intervals->end[j];
-			if(zb->l >= 32 && s0 < e0) {
-				uint32_t *r = (uint32_t*) zb->p + 8*(zb->l/32-1);
-				float *rf = (float*) r, value = it->intervals->value[j];
-				if(r[0] == i && s0 >= r[1] && (uint64_t) r[1] + size <= UINT32_MAX && (uint64_t) s0 + size <= UINT32_MAX && e0 <= r[1] + size) {
-					uint32_t rv = e0 - s0;
-					r[2] = s0 + rv;
-					r[3] += rv;
-					if(rf[4] > value) rf[4] = value;
-					if(rf[5] < value) rf[5] = value;
-					sum[k] += rv*value;
-					sumsq[k] += rv*pow(value, 2.0);
-					continue;
-				}
-			}
-			if(addIntervalValue(fp, &(fp->writeBuffer->nNodes[k]), sum+k, sumsq+k, fp->writeBuffer->lastZoomBuffer[k], fp->hdr->bufSize/32, fp->hdr->zoomHdrs->level[k], i, it->intervals->start[j], it->intervals->end[j], it->intervals->value[j])) goto error;
-			while(fp->writeBuffer->lastZoomBuffer[k]->next) fp->writeBuffer->lastZoomBuffer[k] = fp->writeBuffer->lastZoomBuffer[k]->next;
-		}
-	  }
-	  it = bwIteratorNext(it);
-	}
-	bwIteratorDestroy(it);
-	it = NULL;
-
-    }
-
-    //Finish the last entry of each level, since nothing follows it to do so in updateInterval()
-    for(k=0; k<fp->hdr->nLevels; k++) {
-        bwZoomBuffer_t *zb = fp->writeBuffer->lastZoomBuffer[k];
-        if(zb->l >= 32) {
-            float *fp2 = (float*) zb->p;
-            fp2[8*(zb->l/32-1)+6] = sum[k];
-            fp2[8*(zb->l/32-1)+7] = sumsq[k];
+    //Fast path: the interval lies entirely within the current zoom record, so just update it
+    if(zb->l >= 32 && s0 < e0) {
+        uint32_t *r = (uint32_t*) zb->p + 8*(zb->l/32-1);
+        float *rf = (float*) r;
+        if(r[0] == tid && s0 >= r[1] && (uint64_t) r[1] + size <= UINT32_MAX && (uint64_t) s0 + size <= UINT32_MAX && e0 <= r[1] + size) {
+            uint32_t rv = e0 - s0;
+            r[2] = s0 + rv;
+            r[3] += rv;
+            if(rf[4] > value) rf[4] = value;
+            if(rf[5] < value) rf[5] = value;
+            z->sum[0] += rv*value;
+            z->sumsq[0] += rv*pow(value, 2.0);
+            return 0;
         }
     }
+    if(addIntervalValue(fp, 0, &(wb->nNodes[0]), z->sum, z->sumsq, zb, fp->hdr->bufSize/32, size, tid, s0, e0, value)) return 1;
+    while(wb->lastZoomBuffer[0]->next) wb->lastZoomBuffer[0] = wb->lastZoomBuffer[0]->next;
+    return 0;
+}
+
+//Add the items of an uncompressed data block to the first zoom level, the same way as reading them back would. Returns 0 on success.
+static int zoomFeedBlock(bigWigFile_t *fp, const void *buf) {
+    struct bwZoomBuilder_t *z = fp->writeBuffer->zoom;
+    const uint32_t *h = (const uint32_t*) buf, *p = h + 6;
+    const float *f = (const float*) p;
+    uint32_t tid = h[0], bstart = h[1], step = h[3], span = h[4], i, start, end, len;
+    uint8_t type = ((const uint8_t*) buf)[20];
+    uint16_t nItems;
+    float value;
+
+    if(z->state == 2) return 0;
+    memcpy(&nItems, (const char*) buf + 22, sizeof(uint16_t));
+    //Zoom records must be sorted, so blocks out of order mean reading the data back in bwFinalize() instead
+    if(type < 1 || type > 3 || tid >= fp->cl->nKeys || (z->fed && (tid < z->lastTid || (tid == z->lastTid && bstart < z->lastStart)))) {
+        z->state = 2;
+        return 0;
+    }
+    z->fed = 1;
+    z->lastTid = tid;
+    z->lastStart = bstart;
+    len = fp->cl->len[tid];
+
+    for(i=0; i<nItems; i++) {
+        switch(type) {
+        case 1:
+            start = p[3*i];
+            end = p[3*i+1];
+            value = f[3*i+2];
+            break;
+        case 2:
+            start = p[2*i];
+            end = start + span;
+            value = f[2*i+1];
+            break;
+        default:
+            start = bstart + i*step;
+            end = start + span;
+            value = f[i];
+            break;
+        }
+        //Reading back only returns items overlapping [0, len), and stops at the first one past the end
+        if(start >= len) break;
+        if(!end) continue;
+        if(zoomAddInterval(fp, tid, start, end, value)) return 1;
+    }
+    return 0;
+}
+
+//Pick the zoom sizes from the intervals so far, then add the held blocks. Returns 0 on success.
+static int zoomStart(bigWigFile_t *fp, uint32_t nLevels) {
+    struct bwZoomBuilder_t *z = fp->writeBuffer->zoom;
+    uint32_t zoom = zoomBaseSize(fp), i;
+    int rv = 0;
+
+    if(!zoom) return 1;
+    if(makeZoomLevels(fp, zoom, nLevels)) return 1;
+    z->state = 1;
+    for(i=0; i<z->nHeld; i++) {
+        if(!rv && zoomFeedBlock(fp, z->held[i])) rv = 1;
+        free(z->held[i]);
+    }
+    z->nHeld = 0;
+    return rv;
+}
+
+//Called by flushBuffer() with each data block before it's compressed
+static void zoomAddBlock(bigWigFile_t *fp) {
+    bwWriteBuffer_t *wb = fp->writeBuffer;
+    struct bwZoomBuilder_t *z = wb->zoom;
+    void *c;
+
+    if(!z) {
+        z = wb->zoom = calloc(1, sizeof(struct bwZoomBuilder_t));
+        if(!z) return;
+        z->nWanted = fp->hdr->nLevels;
+    }
+    if(z->state == 2) return;
+    if(z->state == 1) {
+        if(zoomFeedBlock(fp, wb->p)) z->state = 2;
+        return;
+    }
+    c = malloc(wb->l);
+    if(!c) {
+        z->state = 2;
+        return;
+    }
+    memcpy(c, wb->p, wb->l);
+    z->held[z->nHeld++] = c;
+    if(z->nHeld == ZOOM_HOLD_BLOCKS && zoomStart(fp, z->nWanted + ZOOM_SPARE_LEVELS)) z->state = 2;
+}
+
+//Data blocks decompressed at a time when the zoom levels have to be built by reading the data back.
+#define ZOOM_BLOCKS_PER_ITERATION 64
+
+//Finish the zoom levels and pick which ones to write. Normally they were built as the data was written, otherwise the data is read back. Returns 0 on success.
+int constructZoomLevels(bigWigFile_t *fp) {
+    bwWriteBuffer_t *wb = fp->writeBuffer;
+    struct bwZoomBuilder_t *z = wb->zoom;
+    bwOverlapIterator_t *it = NULL;
+    uint32_t i, j, k, target;
+
+    if(!z) {
+        z = wb->zoom = calloc(1, sizeof(struct bwZoomBuilder_t));
+        if(!z) return 1;
+        z->nWanted = fp->hdr->nLevels;
+        z->state = 2;
+    }
+    //Few enough blocks were written that none were added yet, so the zoom sizes come from all of the data
+    if(z->state == 0 && zoomStart(fp, z->nWanted)) z->state = 2;
+    if(z->state != 1) {
+        for(i=0; i<z->nHeld; i++) free(z->held[i]);
+        z->nHeld = 0;
+        freeZoomLevels(fp);
+        target = zoomBaseSize(fp);
+        if(!target) return 0; //No zoom levels
+        if(makeZoomLevels(fp, target, z->nWanted)) return 1;
+        for(i=0; i<fp->cl->nKeys; i++) {
+            it = bwOverlappingIntervalsIterator(fp, fp->cl->chrom[i], 0, fp->cl->len[i], ZOOM_BLOCKS_PER_ITERATION);
+            if(!it) return 1;
+            while(it->data != NULL) {
+                for(j=0; j<it->intervals->l; j++) {
+                    if(zoomAddInterval(fp, i, it->intervals->start[j], it->intervals->end[j], it->intervals->value[j])) goto error;
+                }
+                it = bwIteratorNext(it);
+            }
+            bwIteratorDestroy(it);
+            it = NULL;
+        }
+    }
+
+    //Finish the last record of each level, since nothing follows it to do so, then add the last buffer to the next level
+    for(k=0; k<fp->hdr->nLevels; k++) {
+        bwZoomBuffer_t *zb = wb->lastZoomBuffer[k];
+        if(zb->l < 32) continue;
+        ((float*) zb->p)[8*(zb->l/32-1)+6] = z->sum[k];
+        ((float*) zb->p)[8*(zb->l/32-1)+7] = z->sumsq[k];
+        if(k+1 == fp->hdr->nLevels) break;
+        for(j=0; j+32 <= zb->l; j+=32) {
+            if(zoomAddRecord(fp, k+1, (uint32_t*) ((char*) zb->p + j))) return 1;
+        }
+    }
+
+    //The sizes were picked from the start of the data, so skip levels that are too fine for all of it
+    z->first = 0;
+    target = zoomBaseSize(fp);
+    while(z->first+1 < fp->hdr->nLevels && 2*(uint64_t) fp->hdr->zoomHdrs->level[z->first] < target) z->first++;
 
     //Make an index for each zoom level
     for(i=0; i<fp->hdr->nLevels; i++) {
         fp->hdr->zoomHdrs->idx[i] = calloc(1, sizeof(bwRTree_t));
         if(!fp->hdr->zoomHdrs->idx[i]) return 1;
-        fp->hdr->zoomHdrs->idx[i]->blockSize = fp->writeBuffer->blockSize;
+        fp->hdr->zoomHdrs->idx[i]->blockSize = wb->blockSize;
     }
-
-
-    free(sum);
-    free(sumsq);
 
     return 0;
 
 error:
     if(it) bwIteratorDestroy(it);
-    if(sum) free(sum);
-    if(sumsq) free(sumsq);
     return 1;
 }
 
@@ -1159,9 +1396,10 @@ int writeZoomLevels(bigWigFile_t *fp) {
     bwZoomBuffer_t *zb, *zb2;
     bwWriteBuffer_t *wb = fp->writeBuffer;
     uLongf sz;
+    uint32_t first = wb->zoom ? wb->zoom->first : 0, nWanted = wb->zoom ? wb->zoom->nWanted : fp->hdr->nLevels;
 
-    for(i=0; i<fp->hdr->nLevels; i++) {
-        if(i) {
+    for(i=first; i<fp->hdr->nLevels && actualNLevels < nWanted; i++) {
+        if(i > first) {
             //Is this a duplicate level?
             if(fp->writeBuffer->nNodes[i] == fp->writeBuffer->nNodes[i-1]) break;
         }
@@ -1177,7 +1415,7 @@ int writeZoomLevels(bigWigFile_t *fp) {
         fp->writeBuffer->firstIndexNode = NULL;
         fp->writeBuffer->currentIndexNode = NULL;
         while(zb) {
-            //Full buffers were compressed in addIntervalValue(), this handles the last one of each level
+            //Full buffers were compressed as they filled, this handles the last one of each level
             if(compressZoomBuffer(fp, zb)) return 2;
             sz = zb->l;
 
@@ -1280,7 +1518,8 @@ int writeZoomLevels(bigWigFile_t *fp) {
     }
 
     //Free unused zoom levels
-    for(i=actualNLevels; i<fp->hdr->nLevels; i++) {
+    for(i=0; i<fp->hdr->nLevels; i++) {
+        if(i >= first && i < first+actualNLevels) continue;
         zb = fp->writeBuffer->firstZoomBuffer[i];
         while(zb) {
             if(zb->p) free(zb->p);
@@ -1295,7 +1534,7 @@ int writeZoomLevels(bigWigFile_t *fp) {
     offset1 = bwTell(fp);
     if(bwSetPos(fp, 0x40)) return 7;
     four = 0;
-    for(i=0; i<actualNLevels; i++) {
+    for(i=first; i<first+actualNLevels; i++) {
         if(fwrite(&(fp->hdr->zoomHdrs->level[i]), sizeof(uint32_t), 1, fp->URL->x.fp) != 1) return 8;
         if(fwrite(&four, sizeof(uint32_t), 1, fp->URL->x.fp) != 1) return 9;
         if(fwrite(&(fp->hdr->zoomHdrs->dataOffset[i]), sizeof(uint64_t), 1, fp->URL->x.fp) != 1) return 10;
@@ -1342,10 +1581,14 @@ int bwFinalize(bigWigFile_t *fp) {
     //Zoom level stuff here?
     if(fp->hdr->nLevels && fp->writeBuffer->nBlocks) {
         offset = bwTell(fp);
-        if(makeZoomLevels(fp)) return 5;
         if(constructZoomLevels(fp)) return 6;
         bwSetPos(fp, offset);
-        if(writeZoomLevels(fp)) return 7; //This write nLevels as well
+        if(fp->hdr->nLevels) {
+            if(writeZoomLevels(fp)) return 7; //This write nLevels as well
+        } else {
+            uint16_t zero = 0;
+            if(writeAtPos(&zero, sizeof(uint16_t), 1, 0x6, fp->URL->x.fp)) return 7;
+        }
     }
 
     //write magic at the end of the file

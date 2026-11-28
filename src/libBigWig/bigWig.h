@@ -205,6 +205,7 @@ typedef struct {
     uLongf compressPsz; /**<The size of the compression buffer*/
     void *compressP; /**<A compressed buffer of size compressPsz*/
     void *compressor; /**<A libdeflate compressor, only used when built with BW_USE_LIBDEFLATE*/
+    struct bwZoomBuilder_t *zoom; /**<Builds the zoom levels as the data is written*/
 } bwWriteBuffer_t;
 
 /*!

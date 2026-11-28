@@ -291,6 +291,7 @@ static void bwDestroyWriteBuffer(bwWriteBuffer_t *wb) {
     if(wb->firstZoomBuffer) free(wb->firstZoomBuffer);
     if(wb->lastZoomBuffer) free(wb->lastZoomBuffer);
     if(wb->nNodes) free(wb->nNodes);
+    bwDestroyZoomBuilder(wb);
 #ifdef BW_USE_LIBDEFLATE
     if(wb->compressor) libdeflate_free_compressor(wb->compressor);
 #endif

@@ -82,6 +82,12 @@ void bwDestroyBlockCache(bigWigFile_t *fp);
 void bwDestroyTidHash(bigWigFile_t *fp);
 
 /*!
+ * @brief Free the state used to build the zoom levels while writing.
+ * @param wb The write buffer whose state to free.
+ */
+void bwDestroyZoomBuilder(bwWriteBuffer_t *wb);
+
+/*!
  * @brief Get a decompressed data or zoom block, using the cache of recently decompressed blocks.
  * @param fp The file to read from.
  * @param offset The block's offset in the file.

@@ -127,6 +127,45 @@ static int split_fields(char *s, char **fields, const int max) {
     return n;
 }
 
+// Read whitespace then a uint32_t ending in whitespace, as parse_u32() would after split_fields(); NULL if it doesn't fit that.
+static inline char *scan_u32(char *p, uint32_t *out) {
+    while (is_space(*p)) p++;
+    const char *d = p;
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (uint64_t) (*p++ - '0');
+        if (v > UINT32_MAX) return NULL;
+    }
+    if (p == d || !is_space(*p)) return NULL;
+    *out = (uint32_t) v;
+    return p;
+}
+
+// One-pass parse of a plain "chrom start end value" line (same result as split_fields() + parse_*()); false and untouched otherwise.
+static bool parse_bg_line(char *s, char **chrom, size_t *chrom_len, uint32_t *start, uint32_t *end, float *val) {
+    char *p = s;
+    while (is_space(*p)) p++;
+    if (*p == '\0' || *p == '#' || *p == 't' || *p == 'b') return false;
+    char *c = p;
+    while (*p && !is_space(*p)) p++;
+    char *c_end = p;
+    if (!*p || !(p = scan_u32(p, start)) || !(p = scan_u32(p, end))) return false;
+    while (is_space(*p)) p++;
+    char *v = p;
+    while (*p && !is_space(*p)) p++;
+    if (p == v) return false;
+    const char saved = *p;
+    *p = '\0';
+    if (!parse_float(v, val)) {
+        *p = saved;
+        return false;
+    }
+    *c_end = '\0';
+    *chrom = c;
+    *chrom_len = (size_t) (c_end - c);
+    return true;
+}
+
 static bool is_header_line(const char *first_field) {
     if (first_field[0] != 't' && first_field[0] != 'b') return false;
     return strcmp(first_field, "track") == 0 || strcmp(first_field, "browser") == 0;
@@ -2188,24 +2227,30 @@ static int bg2bw(int argc, char **argv) {
     int dret, ks_len;
     char *chrom_last = NULL;
     const char *k_name = NULL;
+    size_t k_len = 0;
     int64_t frow = 0, erow = 0;
     uint32_t end_last = 0;
     while ((ks_len = ks_getuntil(ks_bg, KS_SEP_LINE, &str, &dret)) >= 0) {
         frow++;
         if (ks_len == 0) continue;
         char *f[4];
-        int nf = split_fields(str.s, f, 4);
-        if (nf == 0 || f[0][0] == '#' || is_header_line(f[0])) continue;
+        size_t f0_len;
         uint32_t start, end;
         float val;
-        if (nf < 4 || !parse_u32(f[1], &start) || !parse_u32(f[2], &end) || !parse_float(f[3], &val)) {
-            fprintf(stderr, "[E::bg2bw] Error: Malformed bedGraph data on line %"PRId64"\n", frow);
-            goto bg2bw_fail;
+        if (!parse_bg_line(str.s, &f[0], &f0_len, &start, &end, &val)) {
+            int nf = split_fields(str.s, f, 4);
+            if (nf == 0 || f[0][0] == '#' || is_header_line(f[0])) continue;
+            if (nf < 4 || !parse_u32(f[1], &start) || !parse_u32(f[2], &end) || !parse_float(f[3], &val)) {
+                fprintf(stderr, "[E::bg2bw] Error: Malformed bedGraph data on line %"PRId64"\n", frow);
+                goto bg2bw_fail;
+            }
+            f0_len = strlen(f[0]);
         }
         // Most lines are on the same chromosome as the last one, so skip hashing the name again.
-        if (k_name == NULL || strcmp(f[0], k_name) != 0) {
+        if (k_name == NULL || f0_len != k_len || memcmp(f[0], k_name, f0_len) != 0) {
             k = kh_get(str_m, bgChroms, f[0]);
             k_name = k == kh_end(bgChroms) ? NULL : kh_key(bgChroms, k);
+            k_len = k_name ? strlen(k_name) : 0;
         }
         if (k == kh_end(bgChroms)) {
             if (!ignore_unknown_chr) {
