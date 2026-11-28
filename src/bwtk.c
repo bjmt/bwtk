@@ -171,6 +171,11 @@ static bool is_header_line(const char *first_field) {
     return strcmp(first_field, "track") == 0 || strcmp(first_field, "browser") == 0;
 }
 
+// Print any NaN as "nan": glibc prints a NaN with its sign bit set (e.g. from 0/0) as "-nan".
+static inline double pnan(const double x) {
+    return isnan(x) ? (double) NAN : x;
+}
+
 // NaN-aware equality, so runs of NaN still collapse into one interval.
 static inline bool same_val(const float a, const float b) {
     return a == b || (isnan(a) && isnan(b));
@@ -490,7 +495,7 @@ static void ranges_flush(output_t *o, ranges_t *r) {
             }
             if (need > sizeof buf) {
                 output_write(o, last_chrom, clen);
-                used = (size_t) snprintf(buf, sizeof buf, "\t%"PRIu32"\t%"PRIu32"\t%g\n", r->start[i], r->end[i], (double) r->val[i]);
+                used = (size_t) snprintf(buf, sizeof buf, "\t%"PRIu32"\t%"PRIu32"\t%g\n", r->start[i], r->end[i], pnan(r->val[i]));
                 continue;
             }
             char *w = buf + used;
@@ -500,7 +505,7 @@ static void ranges_flush(output_t *o, ranges_t *r) {
             w = put_u32(w, r->start[i]);
             *w++ = '\t';
             w = put_u32(w, r->end[i]);
-            w += snprintf(w, 32, "\t%g\n", (double) r->val[i]);
+            w += snprintf(w, 32, "\t%g\n", pnan(r->val[i]));
             used = (size_t) (w - buf);
         }
         output_write(o, buf, used);
@@ -1465,14 +1470,14 @@ static int score_range(bigWigFile_t *bw, int64_t tid, const bedItem_t *item, voi
     }
     const char *name = c->bed->names[item->namei];
     if (c->stat == NONE) {
-        fprintf(c->fout, "%s\t%u\t%u\t%g\t%g\t%g\t%g\t%g\n", name, size, covered, sum, mean0, mean, min_val, max_val);
+        fprintf(c->fout, "%s\t%u\t%u\t%g\t%g\t%g\t%g\t%g\n", name, size, covered, pnan(sum), pnan(mean0), pnan(mean), pnan(min_val), pnan(max_val));
     } else if (c->stat == SIZE || c->stat == COVERED) {
         fprintf(c->fout, "%s\t%u\t%u\t%s\t%u\t%c\n", chromName, bed_start, bed_end, name,
                 c->stat == SIZE ? size : covered, item->strand);
     } else {
         double v = c->stat == SUM ? sum : c->stat == MEAN0 ? mean0 : c->stat == MEAN ? mean
                  : c->stat == MIN ? min_val : max_val;
-        fprintf(c->fout, "%s\t%u\t%u\t%s\t%g\t%c\n", chromName, bed_start, bed_end, name, v, item->strand);
+        fprintf(c->fout, "%s\t%u\t%u\t%s\t%g\t%c\n", chromName, bed_start, bed_end, name, pnan(v), item->strand);
     }
     return 0;
 }
@@ -2361,7 +2366,7 @@ typedef struct {
 static void regions_emit(regions_ctx_t *c) {
     if (c->open && c->end - c->start >= c->min_size) {
         fprintf(c->fout, "%s\t%"PRIu32"\t%"PRIu32"\t%s:%"PRIu32"-%"PRIu32"\t%g\t.\n", c->chrom, c->start, c->end,
-                c->chrom, c->start, c->end, (double) c->best);
+                c->chrom, c->start, c->end, pnan(c->best));
         c->n++;
     }
     c->open = false;
@@ -2679,7 +2684,7 @@ static int cor(int argc, char **argv) {
     for (int i = 0; i < n_bw; i++) {
         fputs(argv[optind + i], fout);
         for (int j = 0; j < n_bw; j++) {
-            fprintf(fout, "\t%g", i == j ? 1.0 : pearson(v[i], v[j], n_keep));
+            fprintf(fout, "\t%g", i == j ? 1.0 : pnan(pearson(v[i], v[j], n_keep)));
         }
         fputc('\n', fout);
     }
@@ -2759,11 +2764,11 @@ static int info(int argc, char **argv) {
     fprintf(fout, "genome_size\t%"PRIu64"\n", genome);
     fprintf(fout, "bases_covered\t%"PRIu64"\n", h->nBasesCovered);
     fprintf(fout, "data_blocks\t%"PRIu64"\n", bw->idx ? bw->idx->nItems : 0);
-    fprintf(fout, "min\t%g\n", n > 0 ? h->minVal : (double) NAN);
-    fprintf(fout, "max\t%g\n", n > 0 ? h->maxVal : (double) NAN);
-    fprintf(fout, "mean\t%g\n", mean);
-    fprintf(fout, "sd\t%g\n", n > 0 ? sqrt(max(var, 0.0)) : (double) NAN);
-    fprintf(fout, "sum\t%g\n", h->sumData);
+    fprintf(fout, "min\t%g\n", n > 0 ? pnan(h->minVal) : (double) NAN);
+    fprintf(fout, "max\t%g\n", n > 0 ? pnan(h->maxVal) : (double) NAN);
+    fprintf(fout, "mean\t%g\n", pnan(mean));
+    fprintf(fout, "sd\t%g\n", n > 0 ? pnan(sqrt(max(var, 0.0))) : (double) NAN);
+    fprintf(fout, "sum\t%g\n", pnan(h->sumData));
     fprintf(fout, "zoom_levels\t%u\n", (unsigned) h->nLevels);
     fputs("zoom_sizes\t", fout);
     for (uint16_t i = 0; i < h->nLevels; i++) fprintf(fout, "%s%"PRIu32, i ? "," : "", h->zoomHdrs->level[i]);
