@@ -1405,6 +1405,160 @@ test_merge_sweep_shortest_length() {
   assert_eq "merged" "$(tr '\t' ' ' < "$d/out.bg" | tr '\n' ';')" "c 0 40 3;c 40 60 2;"
 }
 
+# --- compare, values bins/-a/-e/-x, regions, cor, info, -T, -U ---
+
+# a: c1 0-10=3, 10-20=1, 30-40=7; c2 0-50=2.  b: c1 0-20=1, 50-60=4; c2 0-25=0.
+make_ab() {
+  local d="$1"
+  write_chromsizes "$d/cs" "c1 100" "c2 50"
+  write_bg "$d/a.bg" "c1 0 10 3" "c1 10 20 1" "c1 30 40 7" "c2 0 50 2"
+  write_bg "$d/b.bg" "c1 0 20 1" "c1 50 60 4" "c2 0 25 0"
+  make_bw "$d/a.bw" "$d/cs" "$d/a.bg" && make_bw "$d/b.bw" "$d/cs" "$d/b.bg"
+}
+
+test_compare_log2_ratio_diff() {
+  local d="$1"
+  make_ab "$d" || return 1
+  assert_eq "log2" "$("$BWTK" compare -B -o - "$d/a.bw" "$d/b.bw" | tr '\t\n' ' ;')" \
+    "c1 0 10 1;c1 10 20 0;c2 0 25 1.58496;" || return 1
+  assert_eq "ratio" "$("$BWTK" compare -r -B -o - "$d/a.bw" "$d/b.bw" | tr '\t\n' ' ;')" \
+    "c1 0 10 2;c1 10 20 1;c2 0 25 3;" || return 1
+  assert_eq "diff" "$("$BWTK" compare -d -B -o - "$d/a.bw" "$d/b.bw" | tr '\t\n' ' ;')" \
+    "c1 0 10 2;c1 10 20 0;c2 0 25 2;" || return 1
+  "$BWTK" compare -d -r -o "$d/x.bw" "$d/a.bw" "$d/b.bw" 2>"$d/err" && return 1
+  assert_contains "$d/err" "Use only one of -d and -r"
+}
+
+test_compare_zero_pad_and_pseudocount() {
+  local d="$1"
+  make_ab "$d" || return 1
+  assert_eq "diff -z" "$("$BWTK" compare -d -z -B -o - "$d/a.bw" "$d/b.bw" | tr '\t\n' ' ;')" \
+    "c1 0 10 2;c1 10 20 0;c1 30 40 7;c1 50 60 -4;c2 0 50 2;" || return 1
+  assert_eq "ratio -p 0" "$("$BWTK" compare -r -p 0 -B -o - "$d/a.bw" "$d/b.bw" 2>"$d/err" | tr '\t\n' ' ;')" \
+    "c1 0 10 3;c1 10 20 1;c2 0 25 inf;" || return 1
+  assert_contains "$d/err" "divided by 0"
+}
+
+test_trim_floor_T() {
+  local d="$1"
+  make_ab "$d" || return 1
+  assert_eq "-T" "$("$BWTK" adjust -T 2 -t 5 -B -i "$d/a.bw" -o - | tr '\t\n' ' ;')" \
+    "c1 0 10 3;c1 10 20 2;c1 30 40 5;c2 0 50 2;" || return 1
+  "$BWTK" adjust -T 6 -t 5 -i "$d/a.bw" -o "$d/x.bw" 2>"$d/err" && return 1
+  assert_contains "$d/err" "-T can't be larger than -t"
+}
+
+test_values_bins() {
+  local d="$1"
+  make_ab "$d" || return 1
+  write_bed "$d/r.bed" "c1 0 10 r1 0 +" "c1 5 25 r2 0 -" "c1 95 105 r3 0 +" "c2 0 3 r4 0 +"
+  "$BWTK" values -n 4 -b "$d/r.bed" -i "$d/a.bw" -o "$d/v.tsv" || return 1
+  assert_eq "bins" "$(tr '\t\n' ' ;' < "$d/v.tsv")" \
+    "Range 1 2 3 4;r1 3 3 3 3;r2 0 1 1 3;r3 0 0 nan nan;r4 nan 2 2 2;" || return 1
+  "$BWTK" values -n 4 -e nan -b "$d/r.bed" -i "$d/a.bw" -o "$d/v.tsv" || return 1
+  assert_eq "bins -e nan" "$(sed -n 3p "$d/v.tsv" | tr '\t' ' ')" "r2 nan 1 1 3"
+}
+
+test_values_collapse_a() {
+  local d="$1"
+  make_ab "$d" || return 1
+  write_bed "$d/r.bed" "c1 0 10 r1 0 +" "c1 5 25 r2 0 -" "c1 95 105 r3 0 +" "c2 0 3 r4 0 +"
+  assert_eq "mean" "$("$BWTK" values -n 4 -a mean -b "$d/r.bed" -i "$d/a.bw" -o - | tr '\t\n' ' ;')" \
+    "Range 1 2 3 4;mean 1 1.5 2 2.66667;" || return 1
+  assert_eq "median" "$("$BWTK" values -n 4 -a median -b "$d/r.bed" -i "$d/a.bw" -o - | sed -n 2p | tr '\t' ' ')" \
+    "median 0 1.5 2 3" || return 1
+  assert_eq "sum" "$("$BWTK" values -n 4 -a sum -b "$d/r.bed" -i "$d/a.bw" -o - | sed -n 2p | tr '\t' ' ')" \
+    "sum 3 6 6 8" || return 1
+  "$BWTK" values -a mode -b "$d/r.bed" -i "$d/a.bw" -o "$d/x.tsv" 2>"$d/err" && return 1
+  assert_contains "$d/err" "-a must be one of"
+}
+
+test_values_empty_and_off_values() {
+  local d="$1"
+  make_ab "$d" || return 1
+  write_bed "$d/r.bed" "c1 95 105 r3 0 +" "c2 0 3 r4 0 +"
+  assert_eq "-e -x" "$("$BWTK" values -s 6 -e -1 -x -9 -b "$d/r.bed" -i "$d/a.bw" -o - | tr '\t\n' ' ;')" \
+    "Range 1 2 3 4 5 6;r3 -1 -1 -1 -9 -9 -9;r4 -9 -9 2 2 2 2;"
+}
+
+test_regions_cutoff_gap_min() {
+  local d="$1"
+  make_ab "$d" || return 1
+  assert_eq "-c 2" "$("$BWTK" regions -c 2 -i "$d/a.bw" -o - 2>/dev/null | cut -f1-3,5 | tr '\t\n' ' ;')" \
+    "c1 0 10 3;c1 30 40 7;c2 0 50 2;" || return 1
+  assert_eq "-g 20" "$("$BWTK" regions -c 2 -g 20 -i "$d/a.bw" -o - 2>/dev/null | cut -f1-3,5 | tr '\t\n' ' ;')" \
+    "c1 0 40 7;c2 0 50 2;" || return 1
+  assert_eq "-m 25" "$("$BWTK" regions -c 2 -m 25 -i "$d/a.bw" -o - 2>/dev/null | cut -f1-4 | tr '\t\n' ' ;')" \
+    "c2 0 50 c2:0-50;" || return 1
+  assert_eq "-v" "$("$BWTK" regions -c 2.5 -v -i "$d/a.bw" -o - 2>/dev/null | cut -f1-3,5 | tr '\t\n' ' ;')" \
+    "c1 10 20 1;c2 0 50 2;" || return 1
+  "$BWTK" regions -i "$d/a.bw" -o "$d/x.bed" 2>"$d/err" && return 1
+  assert_contains "$d/err" "Missing -c"
+}
+
+test_cor_pearson_spearman() {
+  local d="$1"
+  write_chromsizes "$d/cs" "c1 40"
+  write_bg "$d/x.bg" "c1 0 10 1" "c1 10 20 2" "c1 20 30 3" "c1 30 40 4"
+  write_bg "$d/y.bg" "c1 0 10 8" "c1 10 20 6" "c1 20 30 4" "c1 30 40 2"
+  write_bg "$d/z.bg" "c1 0 10 1" "c1 10 20 4" "c1 20 30 9" "c1 30 40 16"
+  make_bw "$d/x.bw" "$d/cs" "$d/x.bg" && make_bw "$d/y.bw" "$d/cs" "$d/y.bg" && make_bw "$d/z.bw" "$d/cs" "$d/z.bg" || return 1
+  "$BWTK" cor -w 10 -o "$d/p.tsv" "$d/x.bw" "$d/y.bw" "$d/z.bw" 2>"$d/err" || return 1
+  assert_eq "x~y" "$(tsv_field "$d/p.tsv" 2 3)" "-1" || return 1
+  assert_eq "x~z" "$(tsv_field "$d/p.tsv" 2 4)" "0.984374" || return 1
+  assert_contains "$d/err" "Using 4/4 bins" || return 1
+  "$BWTK" cor -s -w 10 -o "$d/s.tsv" "$d/x.bw" "$d/z.bw" 2>/dev/null || return 1
+  assert_eq "spearman" "$(tsv_field "$d/s.tsv" 2 3)" "1"
+}
+
+test_cor_skip_empty_and_bed() {
+  local d="$1"
+  make_ab "$d" || return 1
+  "$BWTK" cor -n -w 5 -o "$d/n.tsv" "$d/a.bw" "$d/b.bw" 2>"$d/err" || return 1
+  assert_contains "$d/err" "Using 9/30 bins" || return 1
+  assert_eq "-n" "$(tsv_field "$d/n.tsv" 2 3)" "0" || return 1
+  write_bed "$d/r.bed" "c1 0 10 r1" "c1 5 25 r2" "c2 0 3 r4" "nope 0 5 r5"
+  "$BWTK" cor -b "$d/r.bed" -o "$d/b.tsv" "$d/a.bw" "$d/b.bw" 2>"$d/err" || return 1
+  assert_contains "$d/err" "Using only 3/4 ranges" || return 1
+  assert_contains "$d/err" "Using 3/3 ranges"
+}
+
+test_info_header_stats() {
+  local d="$1"
+  make_ab "$d" || return 1
+  "$BWTK" info -i "$d/a.bw" > "$d/i.tsv" || return 1
+  assert_eq "covered" "$(awk '$1=="bases_covered"{print $2}' "$d/i.tsv")" "80" || return 1
+  assert_eq "min max mean" "$(awk '$1=="min"||$1=="max"||$1=="mean"{printf "%s ", $2}' "$d/i.tsv")" "1 7 2.625 " || return 1
+  assert_eq "genome" "$(awk '$1=="genome_size"{print $2}' "$d/i.tsv")" "150"
+}
+
+test_bg2bw_chrom_order_differs_from_sizes() {
+  local d="$1"
+  # Enough blocks for more than one index leaf, which is when the order mattered.
+  write_chromsizes "$d/cs" "c1 500000" "c2 500000"
+  python3 -c "
+for c in ['c2', 'c1']:
+    for i in range(100000): print(f'{c}\t{i*5}\t{i*5+5}\t{i%13}')" > "$d/in.bg"
+  make_bw "$d/in.bw" "$d/cs" "$d/in.bg" 2>"$d/err" || return 1
+  assert_not_contains "$d/err" "error" || return 1
+  "$BWTK" score -i "$d/in.bw" -o "$d/s.tsv" || return 1
+  assert_eq "both chroms readable" "$(cut -f1,3 "$d/s.tsv" | tail -2 | tr '\t\n' ' ;')" "c1 500000;c2 500000;"
+}
+
+test_bg2bw_unsorted_U() {
+  local d="$1"
+  write_chromsizes "$d/cs" "c1 100" "c2 100"
+  write_bg "$d/in.bg" "c2 10 20 5" "c1 50 60 2" "c1 0 10 1" "c2 0 10 4"
+  "$BWTK" bg2bw -g "$d/cs" -i "$d/in.bg" -o "$d/x.bw" 2>"$d/err" && return 1
+  assert_contains "$d/err" "use -U" || return 1
+  "$BWTK" bg2bw -U -g "$d/cs" -i "$d/in.bg" -o "$d/u.bw" || return 1
+  assert_eq "sorted" "$(dump_bw "$d/u.bw" | tr '\t\n' ' ;')" "c1 0 10 1;c1 50 60 2;c2 0 10 4;c2 10 20 5;" || return 1
+  write_bg "$d/ov.bg" "c1 5 15 1" "c1 0 10 2"
+  "$BWTK" bg2bw -U -g "$d/cs" -i "$d/ov.bg" -o "$d/ov.bw" 2>"$d/err" && return 1
+  assert_contains "$d/err" "overlapping ranges (c1:0-10 and c1:5-15)" || return 1
+  [ ! -e "$d/ov.bw" ]
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1522,6 +1676,18 @@ for t in \
   chroms_sort \
   merge_sweep_overlaps \
   merge_sweep_shortest_length \
+  compare_log2_ratio_diff \
+  compare_zero_pad_and_pseudocount \
+  trim_floor_T \
+  values_bins \
+  values_collapse_a \
+  values_empty_and_off_values \
+  regions_cutoff_gap_min \
+  cor_pearson_spearman \
+  cor_skip_empty_and_bed \
+  info_header_stats \
+  bg2bw_chrom_order_differs_from_sizes \
+  bg2bw_unsorted_U \
 ; do
   run_test "$t"
 done

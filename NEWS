@@ -50,6 +50,41 @@ CHANGES IN DEVELOPMENT VERSION
 
 * New `-s name|size` option for `chroms` to sort the output.
 
+* New `compare` subcommand for the log2 ratio (default), ratio (`-r`) or
+  difference (`-d`) of two bigWigs, e.g. treatment vs input. Ratios use a
+  pseudocount (`-p`, 1 by default), and positions missing from one input
+  are skipped unless `-z` is used to treat them as 0.
+
+* New `regions` subcommand, which writes the regions with scores of at
+  least a cutoff (`-c`, or below it with `-v`) as a BED file. Nearby regions
+  can be joined (`-g`) and small ones dropped (`-m`).
+
+* New `cor` subcommand for the Pearson (or Spearman, `-s`) correlation
+  matrix of two or more bigWigs, using the mean scores of fixed-size bins
+  (`-w`, 10 kb by default) or of the ranges in a BED file (`-b`).
+
+* New `info` subcommand, which prints a summary of a bigWig header (bases
+  covered, min, max, mean, sd, number of blocks and the zoom levels).
+
+* `values` can now split each range into bins (`-n`) and report their mean
+  scores, so ranges of different sizes can be stacked, and can collapse all
+  of the rows into one meta-profile (`-a mean|median|sum`). The values used
+  for positions without signal (0) and off the chromosome (nan) can be
+  changed with `-e` and `-x`.
+
+* New `-T` option for `bg2bw`, `adjust`, `merge` and `compare` to trim
+  values below a minimum (e.g. clipping at 0 after subtracting a
+  background), to go with `-t`.
+
+* New `-U` option for `bg2bw` to read an unsorted bedGraph, which is sorted
+  in memory first (about 16 bytes per line).
+
+* Fixed `bg2bw` writing a broken bigWig when the bedGraph's chromosomes
+  came in a different order than the chrom.sizes file (for example a
+  bedGraph sorted with `sort -k1,1` and the hg38 preset): most or all of
+  the data couldn't be read back. The bundled libBigWig now sorts its index
+  when the file is closed, so any chromosome order works.
+
 * `merge` now works over intervals instead of single bases, which is much
   faster for files with long intervals (e.g. ~6x for 1 kb bins), with
   identical output. The limit of 65535 inputs is gone as well.

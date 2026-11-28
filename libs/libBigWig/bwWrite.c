@@ -756,6 +756,69 @@ int writeIndexTree(bigWigFile_t *fp) {
 }
 
 //Returns 0 on success. The original state SHOULD be preserved on error
+/// @cond SKIP
+struct bwIndexEntry_t {
+    uint32_t tid0, start, tid1, end;
+    uint64_t offset, size;
+};
+/// @endcond
+
+static int cmpIndexEntry(const void *a, const void *b) {
+    const struct bwIndexEntry_t *x = a, *y = b;
+    if(x->tid0 != y->tid0) return x->tid0 < y->tid0 ? -1 : 1;
+    if(x->start != y->start) return x->start < y->start ? -1 : 1;
+    if(x->offset != y->offset) return x->offset < y->offset ? -1 : 1;
+    return 0;
+}
+
+//The R-tree needs the data blocks sorted, but they're indexed in the order written (e.g. chromosomes in another order than the chromosome list), so sort if needed. Returns 0 on success.
+static int sortIndexEntries(bigWigFile_t *fp) {
+    bwLL *ll;
+    bwRTreeNode_t *node;
+    struct bwIndexEntry_t *e;
+    uint64_t n = 0, i;
+    uint32_t j, lastTid = 0, lastStart = 0;
+    int sorted = 1;
+
+    for(ll = fp->writeBuffer->firstIndexNode; ll; ll = ll->next) {
+        node = ll->node;
+        for(j=0; j<node->nChildren; j++, n++) {
+            if(n && (node->chrIdxStart[j] < lastTid || (node->chrIdxStart[j] == lastTid && node->baseStart[j] < lastStart))) sorted = 0;
+            lastTid = node->chrIdxStart[j];
+            lastStart = node->baseStart[j];
+        }
+    }
+    if(sorted) return 0;
+
+    e = malloc(n * sizeof(struct bwIndexEntry_t));
+    if(!e) return 1;
+    for(i = 0, ll = fp->writeBuffer->firstIndexNode; ll; ll = ll->next) {
+        node = ll->node;
+        for(j=0; j<node->nChildren; j++, i++) {
+            e[i].tid0 = node->chrIdxStart[j];
+            e[i].start = node->baseStart[j];
+            e[i].tid1 = node->chrIdxEnd[j];
+            e[i].end = node->baseEnd[j];
+            e[i].offset = node->dataOffset[j];
+            e[i].size = node->x.size[j];
+        }
+    }
+    qsort(e, n, sizeof(struct bwIndexEntry_t), cmpIndexEntry);
+    for(i = 0, ll = fp->writeBuffer->firstIndexNode; ll; ll = ll->next) {
+        node = ll->node;
+        for(j=0; j<node->nChildren; j++, i++) {
+            node->chrIdxStart[j] = e[i].tid0;
+            node->baseStart[j] = e[i].start;
+            node->chrIdxEnd[j] = e[i].tid1;
+            node->baseEnd[j] = e[i].end;
+            node->dataOffset[j] = e[i].offset;
+            node->x.size[j] = e[i].size;
+        }
+    }
+    free(e);
+    return 0;
+}
+
 int writeIndex(bigWigFile_t *fp) {
     uint32_t four = IDX_MAGIC;
     uint64_t idxSize = 0, foo;
@@ -772,6 +835,8 @@ int writeIndex(bigWigFile_t *fp) {
     //Update the file header to indicate the proper index position
     foo = bwTell(fp);
     if(writeAtPos(&foo, sizeof(uint64_t), 1, 0x18, fp->URL->x.fp)) return 3;
+
+    if(sortIndexEntries(fp)) return 4;
 
     //Make the tree
     if(ll == fp->writeBuffer->currentIndexNode) {

@@ -10,15 +10,14 @@ only being able to work with genomes that don't contain any individual
 chromosome larger than the size limit of `uint32_t` (around 4.2 billion).
 This program is built upon the
 [libBigWig](https://github.com/dpryan79/libBigWig) library to read and write
-bigWigs. One note of caution regarding bwtk's usage of this library: during the
-final stages of creating new bigWigs, an indexing step occurs which can require
-a very large amount of memory (on the order of hundreds of MBs, perhaps even
-GBs of memory for larger files). Therefore, expect any subcommand which involves creating new bigWig files to take up a decent chunk of memory. bwtk is otherwise a fairly lightweight and fast program, needing only a few MBs of memory for the remaining subcommands.
+bigWigs. bwtk is a fairly lightweight and fast program: creating a new bigWig
+needs around 30 MB of memory even for large files (with the bundled libBigWig),
+and the other subcommands only need a few MBs.
 
 bwtk mostly reimplements some of the existing functionality from the original UCSC tools, with a few additions and improvements:
 
 - bedGraph files can be gzipped when converting to bigWig
-- Multiple bigWigs can be averaged/summed/min'd/max'd together
+- Multiple bigWigs can be averaged/summed/min'd/max'd together, and two can be compared (log2 ratio, ratio or difference)
 - Retrieval of single-base resolution data from BED ranges
 - Subsetting of bigWigs
 - Value operations such as addition, multiplication, log10 transformation
@@ -44,25 +43,29 @@ Please note that the pre-bundled libBigWig comes with curl functionality disable
 
 ### File transformations
 
-There are three subcommands relating to creating bigWigs:
+There are four subcommands relating to creating bigWigs:
 
 - `bg2bw`: one bedGraph -> [operation] -> one bigWig
 - `adjust`: one bigWig -> [subset] -> [operation] -> one bigWig
 - `merge`: Multiple bigWigs -> [merge] -> [operation] -> one bigWig
+- `compare`: two bigWigs -> [log2 ratio, ratio or difference] -> [operation] -> one bigWig
 
 The only differences between `adjust` and `merge` are that `adjust` works on a single input file and allows for subsetting the output, and `merge` works on more than one input file but has no subsetting option.
 
-`adjust` can also drop regions instead of keeping them (`-b` with `-v`, e.g. for blacklists), average scores into fixed-size windows (`-w`), and scale scores to a given total signal (`-N`). For `bg2bw`, chromosome sizes can come from a chrom.sizes file, an existing bigWig (both with `-g`), or one of the preset genomes (`-p`: tair10, tair12, hg38, mm10 and dm6, primary chromosomes only).
+`adjust` can also drop regions instead of keeping them (`-b` with `-v`, e.g. for blacklists), average scores into fixed-size windows (`-w`), and scale scores to a given total signal (`-N`). For `bg2bw`, chromosome sizes can come from a chrom.sizes file, an existing bigWig (both with `-g`), or one of the preset genomes (`-p`: tair10, tair12, hg38, mm10 and dm6, primary chromosomes only), and an unsorted bedGraph can be sorted in memory first with `-U`. All four share the same value operations (`-a`, `-m`, `-l`, `-t` and `-T` to trim values above or below a cutoff, and `-s`).
 
 ### Data extraction
 
-As well as three subcommands which create non-bigWig outputs:
+As well as several subcommands which create non-bigWig outputs:
 
 - `values`: Extract single base-resolution range scores
 - `score`: Calculate summary information of range scores
+- `regions`: Write the regions with scores above (or below) a cutoff as a BED file
+- `cor`: Correlation (Pearson or Spearman) between bigWigs, over fixed-size bins or BED ranges
 - `chroms`: Retrieve chromosome names and sizes (optionally sorted by name or size with `-s`)
+- `info`: Summary of a bigWig header (bases covered, min, max, mean, sd, zoom levels)
 
-By default `values` and `score` print ranges in the order of the chromosomes in the bigWig (and by position within each), but `-k` keeps the order of the BED file instead.
+By default `values` and `score` print ranges in the order of the chromosomes in the bigWig (and by position within each), but `-k` keeps the order of the BED file instead. `values` can also split each range into a number of bins (`-n`, so the ranges no longer need to be the same size) and collapse all of the rows into one meta-profile (`-a mean`, `median` or `sum`). Positions without signal are 0 and positions off the chromosome are nan, though both can be changed (`-e` and `-x`).
 
 ## Example usage: converting a bedGraph and reducing the file size
 
