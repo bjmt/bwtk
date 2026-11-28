@@ -308,6 +308,7 @@ void bwClose(bigWigFile_t *fp) {
     if(fp->idx) bwDestroyIndex(fp->idx);
     if(fp->writeBuffer) bwDestroyWriteBuffer(fp->writeBuffer);
     bwDestroyBlockCache(fp);
+    bwDestroyTidHash(fp);
     free(fp);
 }
 

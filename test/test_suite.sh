@@ -1321,6 +1321,21 @@ test_k_reorders_stdout_and_missing_chroms() {
   [ ! -e "$d/t.tsv" ]
 }
 
+test_many_chroms_lookup() {
+  local d="$1" i
+  : > "$d/cs"; : > "$d/in.bg"
+  for i in $(seq 1 20); do
+    printf 'c%s\t1000\n' "$i" >> "$d/cs"
+    printf 'c%s\t0\t100\t%s\n' "$i" "$i" >> "$d/in.bg"
+  done
+  make_bw "$d/in.bw" "$d/cs" "$d/in.bg" || return 1
+  assert_eq "roundtrip" "$(dump_bw "$d/in.bw")" "$(cat "$d/in.bg")" || return 1
+  write_bed "$d/in.bed" "c17 0 100 a" "nope 0 100 b" "c3 50 100 c"
+  "$BWTK" score -k -B sum -i "$d/in.bw" -b "$d/in.bed" -o "$d/s.bed" 2>"$d/err" || return 1
+  assert_eq "sums" "$(cut -f1,5 "$d/s.bed" | tr '\t\n' '  ')" "c17 1700 c3 150 " || return 1
+  assert_contains "$d/err" "Found only 2/3 ranges"
+}
+
 test_bg2bw_all_presets() {
   local d="$1" p
   for p in "tair10 1 30427671" "tair12 1 32637894" "hg38 1 248956422" "mm10 1 195471971" "dm6 2L 23513712"; do
@@ -1500,6 +1515,7 @@ for t in \
   score_k_keeps_bed_order \
   values_k_keeps_bed_order \
   k_reorders_stdout_and_missing_chroms \
+  many_chroms_lookup \
   bg2bw_all_presets \
   bg2bw_unknown_preset_lists_available \
   bg2bw_chromsizes_from_bigwig \

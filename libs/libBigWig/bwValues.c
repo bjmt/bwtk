@@ -281,11 +281,76 @@ bwOverlapBlock_t *walkRTreeNodes(bigWigFile_t *bw, bwRTreeNode_t *root, uint32_t
     return overlapsNonLeaf(bw, root, tid, start, end, 0);
 }
 
-//In reality, a hash or some sort of tree structure is probably faster...
+//Below this many chromosomes a linear search is fast enough
+#define BW_TID_HASH_MIN 16
+
+//Open addressing table of chromosome IDs, tied to the chromList_t it was built from
+struct bwTidHash_t {
+    const chromList_t *cl;
+    char **chrom;
+    int64_t nKeys;
+    uint32_t mask;
+    uint32_t *slot; //A chromosome ID, or (uint32_t) -1 when empty
+};
+
+//FNV-1a
+static uint32_t bwHashName(const char *s) {
+    uint32_t h = 2166136261u;
+    for(; *s; s++) h = (h ^ (uint8_t) *s) * 16777619u;
+    return h;
+}
+
+void bwDestroyTidHash(bigWigFile_t *fp) {
+    if(!fp->tidHash) return;
+    free(fp->tidHash->slot);
+    free(fp->tidHash);
+    fp->tidHash = NULL;
+}
+
+//Returns the table for fp->cl, (re)building it if needed, or NULL on error
+static struct bwTidHash_t *bwGetTidHash(bigWigFile_t *fp) {
+    struct bwTidHash_t *h = fp->tidHash;
+    uint32_t i, j, size = 1;
+    if(h && h->cl == fp->cl && h->chrom == fp->cl->chrom && h->nKeys == fp->cl->nKeys) return h;
+    bwDestroyTidHash(fp);
+    if(fp->cl->nKeys > (1 << 30)) return NULL;
+    while(size < 2 * fp->cl->nKeys) size <<= 1;
+    h = calloc(1, sizeof(struct bwTidHash_t));
+    if(!h) return NULL;
+    h->slot = malloc(size * sizeof(uint32_t));
+    if(!h->slot) {
+        free(h);
+        return NULL;
+    }
+    memset(h->slot, 0xff, size * sizeof(uint32_t));
+    h->cl = fp->cl;
+    h->chrom = fp->cl->chrom;
+    h->nKeys = fp->cl->nKeys;
+    h->mask = size - 1;
+    for(i=0; i<fp->cl->nKeys; i++) {
+        for(j = bwHashName(fp->cl->chrom[i]) & h->mask; h->slot[j] != (uint32_t) -1; j = (j + 1) & h->mask) {
+            if(strcmp(fp->cl->chrom[h->slot[j]], fp->cl->chrom[i]) == 0) break; //Keep the first of duplicate names, like a linear search
+        }
+        if(h->slot[j] == (uint32_t) -1) h->slot[j] = i;
+    }
+    fp->tidHash = h;
+    return h;
+}
+
 //Return -1 (AKA 0xFFFFFFFF...) on "not there", so we can hold (2^32)-1 items.
 uint32_t bwGetTid(const bigWigFile_t *fp, const char *chrom) {
     uint32_t i;
+    struct bwTidHash_t *h;
     if(!chrom) return -1;
+    if(fp->cl->nKeys >= BW_TID_HASH_MIN) {
+        h = bwGetTidHash((bigWigFile_t *) fp);
+        if(h) {
+            for(i = bwHashName(chrom) & h->mask; h->slot[i] != (uint32_t) -1; i = (i + 1) & h->mask) {
+                if(strcmp(chrom, fp->cl->chrom[h->slot[i]]) == 0) return h->slot[i];
+            }
+            return -1;
+        }
+    }
     for(i=0; i<fp->cl->nKeys; i++) {
         if(strcmp(chrom, fp->cl->chrom[i]) == 0) return i;
     }
@@ -419,7 +484,7 @@ void bwDestroyBlockCache(bigWigFile_t *fp) {
 }
 
 //Returns the decompressed block at offset (owned by the cache) and sets *len, or NULL on error
-static void *bwGetBlock(bigWigFile_t *fp, uint64_t offset, uint64_t size, uLongf *len) {
+void *bwGetBlock(bigWigFile_t *fp, uint64_t offset, uint64_t size, uLongf *len) {
     struct bwBlockCache_t *c = fp->blockCache;
     int i, slot = 0;
     uLongf bufSize = fp->hdr->bufSize, cap;
@@ -810,10 +875,10 @@ bwOverlappingIntervals_t *bwGetValues(bigWigFile_t *fp, const char *chrom, uint3
         if(!output->value) goto error;
         for(i=0; i<output->l; i++) output->value[i] = NAN;
         for(i=0; i<intermediate->l; i++) {
-            for(j=intermediate->start[i]; j<intermediate->end[i]; j++) {
-                if(j < start || j >= end) continue;
-                output->value[j-start] = intermediate->value[i];
-            }
+            //Only visit the bases inside the query, intervals can be far longer
+            j = intermediate->start[i] < start ? start : intermediate->start[i];
+            n = intermediate->end[i] > end ? end : intermediate->end[i];
+            for(; j<n; j++) output->value[j-start] = intermediate->value[i];
         }
     } else {
         n = 0;

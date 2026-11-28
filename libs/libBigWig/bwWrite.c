@@ -90,7 +90,7 @@ int bwCreateHdr(bigWigFile_t *fp, int32_t maxZooms) {
 
     hdr->bufSize = 32768; //When the file is finalized this is reset if fp->writeBuffer->compressPsz is 0!
     hdr->minVal = DBL_MAX;
-    hdr->maxVal = DBL_MIN;
+    hdr->maxVal = -DBL_MAX;
     fp->hdr = hdr;
     fp->writeBuffer->blockSize = 64;
 
@@ -383,8 +383,9 @@ static int flushBuffer(bigWigFile_t *fp) {
 }
 
 static void updateStats(bigWigFile_t *fp, uint32_t span, float val) {
+    //Not "else if": the first value is both the min and the max so far
     if(val < fp->hdr->minVal) fp->hdr->minVal = val;
-    else if(val > fp->hdr->maxVal) fp->hdr->maxVal = val;
+    if(val > fp->hdr->maxVal) fp->hdr->maxVal = val;
     fp->hdr->nBasesCovered += span;
     fp->hdr->sumData += span*val;
     fp->hdr->sumSquared += span*pow(val,2);
@@ -1089,6 +1090,23 @@ int constructZoomLevels(bigWigFile_t *fp) {
 	while(it->data != NULL){
 	  for(j=0;j<it->intervals->l;j++){
 		for(k=0;k<fp->hdr->nLevels;k++){
+			//Fast path: the interval lies entirely within the current zoom record, so just update it
+			bwZoomBuffer_t *zb = fp->writeBuffer->lastZoomBuffer[k];
+			uint32_t size = fp->hdr->zoomHdrs->level[k], s0 = it->intervals->start[j], e0 = it->intervals->end[j];
+			if(zb->l >= 32 && s0 < e0) {
+				uint32_t *r = (uint32_t*) zb->p + 8*(zb->l/32-1);
+				float *rf = (float*) r, value = it->intervals->value[j];
+				if(r[0] == i && s0 >= r[1] && (uint64_t) r[1] + size <= UINT32_MAX && (uint64_t) s0 + size <= UINT32_MAX && e0 <= r[1] + size) {
+					uint32_t rv = e0 - s0;
+					r[2] = s0 + rv;
+					r[3] += rv;
+					if(rf[4] > value) rf[4] = value;
+					if(rf[5] < value) rf[5] = value;
+					sum[k] += rv*value;
+					sumsq[k] += rv*pow(value, 2.0);
+					continue;
+				}
+			}
 			if(addIntervalValue(fp, &(fp->writeBuffer->nNodes[k]), sum+k, sumsq+k, fp->writeBuffer->lastZoomBuffer[k], fp->hdr->bufSize/32, fp->hdr->zoomHdrs->level[k], i, it->intervals->start[j], it->intervals->end[j], it->intervals->value[j])) goto error;
 			while(fp->writeBuffer->lastZoomBuffer[k]->next) fp->writeBuffer->lastZoomBuffer[k] = fp->writeBuffer->lastZoomBuffer[k]->next;
 		}

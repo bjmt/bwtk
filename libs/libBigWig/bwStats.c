@@ -61,20 +61,14 @@ double getScalar(uint32_t i_start, uint32_t i_end, uint32_t b_start, uint32_t b_
 
 //Returns NULL on error
 static struct vals_t *getVals(bigWigFile_t *fp, bwOverlapBlock_t *o, int i, uint32_t tid, uint32_t start, uint32_t end) {
-    void *buf = NULL, *compBuf = NULL;
-    uLongf sz = fp->hdr->bufSize;
-    int compressed = 0, rv;
-    uint32_t *p, vtid, vstart, vend;
+    void *buf;
+    uLongf sz;
+    uint32_t *p, vtid, vstart, vend, n, lo, hi, mid;
     struct vals_t *vals = NULL;
     struct val_t *v = NULL;
 
-    if(sz) {
-        compressed = 1;
-        buf = malloc(sz);
-    }
-    sz = 0; //This is now the size of the compressed buffer
-
-    if(bwSetPos(fp, o->offset[i])) goto error;
+    buf = bwGetBlock(fp, o->offset[i], o->size[i], &sz);
+    if(!buf) goto error;
 
     vals = calloc(1,sizeof(struct vals_t));
     if(!vals) goto error;
@@ -82,21 +76,19 @@ static struct vals_t *getVals(bigWigFile_t *fp, bwOverlapBlock_t *o, int i, uint
     v = malloc(sizeof(struct val_t));
     if(!v) goto error;
 
-    if(sz < o->size[i]) compBuf = malloc(o->size[i]);
-    if(!compBuf) goto error;
-
-    if(bwRead(compBuf, o->size[i], 1, fp) != 1) goto error;
-    if(compressed) {
-        sz = fp->hdr->bufSize;
-        rv = uncompress(buf, &sz, compBuf, o->size[i]);
-        if(rv != Z_OK) goto error;
-    } else {
-        buf = compBuf;
-        sz = o->size[i];
+    //Records (32 bytes each) are sorted, so binary search for the first one at or after (tid, start), then step back one since it may still overlap
+    n = sz / 32;
+    lo = 0;
+    hi = n;
+    while(lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        p = (uint32_t*) buf + 8 * mid;
+        if(p[0] < tid || (p[0] == tid && p[1] < start)) lo = mid + 1;
+        else hi = mid;
     }
+    if(lo > 0) lo--;
 
-    p = buf;
-    while(((uLongf) ((char*)p - (char*)buf)) < sz) {
+    for(p = (uint32_t*) buf + 8 * lo; lo < n; lo++, p += 8) {
         vtid = p[0];
         vstart = p[1];
         vend = p[2];
@@ -119,17 +111,12 @@ static struct vals_t *getVals(bigWigFile_t *fp, bwOverlapBlock_t *o, int i, uint
         } else if(vtid > tid) {
             break;
         }
-        p+=8;
     }
 
     free(v);
-    free(buf);
-    if(compressed) free(compBuf);
     return vals;
 
 error:
-    if(buf) free(buf);
-    if(compBuf && compressed) free(compBuf);
     if(v) free(v);
     destroyVals_t(vals);
     return NULL;

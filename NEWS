@@ -75,6 +75,23 @@ CHANGES IN DEVELOPMENT VERSION
   also compresses with libdeflate (level 4). The files come out a few
   percent smaller as well, and the data and zoom levels are unchanged.
 
+* Genomes with many chromosomes or scaffolds are much faster: the bundled
+  libBigWig looked up chromosome names with a linear search for every query
+  and every chromosome change while writing, and now uses a hash table. For
+  50k scaffolds, `bg2bw` of 1M intervals went from 15 s to 0.8 s and `score`
+  on 100k ranges from 20 s to 0.2 s.
+
+* `values` no longer slows down on bigWigs with long intervals (it used to
+  step through every base of each overlapping interval, e.g. 1.25 s vs
+  0.05 s for 20k ranges on 100 kb intervals).
+
+* Building the zoom levels when closing a bigWig is about 20% faster, with
+  identical output.
+
+* Fixed the maximum value stored in the bigWig header, which was wrong for
+  constant or all-negative data, or whenever the first value was the
+  largest (a libBigWig bug).
+
 * `bg2bw` parses bedGraph lines faster, and bedGraph output from `adjust`
   and `merge` is built in a buffer instead of one printf per line.
   Gzipped bedGraphs are now written at zlib level 4 instead of 6, which is

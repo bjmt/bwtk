@@ -219,6 +219,7 @@ typedef struct {
     int isWrite; /**<0: Opened for reading, 1: Opened for writing.*/
     int type; /**<0: bigWig, 1: bigBed.*/
     struct bwBlockCache_t *blockCache; /**<Recently decompressed data blocks, used when reading.*/
+    struct bwTidHash_t *tidHash; /**<A chromosome name lookup table, built on first use when there are many chromosomes.*/
 } bigWigFile_t;
 
 /*!

@@ -75,6 +75,22 @@ int bwFinalize(bigWigFile_t *fp);
  */
 void bwDestroyBlockCache(bigWigFile_t *fp);
 
+/*!
+ * @brief Free the chromosome name lookup table.
+ * @param fp The file whose table to free.
+ */
+void bwDestroyTidHash(bigWigFile_t *fp);
+
+/*!
+ * @brief Get a decompressed data or zoom block, using the cache of recently decompressed blocks.
+ * @param fp The file to read from.
+ * @param offset The block's offset in the file.
+ * @param size The block's size on disk.
+ * @param len Set to the decompressed size.
+ * @return The block, owned by the cache and valid until the next call, or NULL on error.
+ */
+void *bwGetBlock(bigWigFile_t *fp, uint64_t offset, uint64_t size, uLongf *len);
+
 /// @cond SKIP
 char *bwStrdup(const char *s);
 /// @endcond
