@@ -1435,8 +1435,13 @@ test_compare_zero_pad_and_pseudocount() {
   assert_eq "diff -z" "$("$BWTK" compare -d -z -B -o - "$d/a.bw" "$d/b.bw" | tr '\t\n' ' ;')" \
     "c1 0 10 2;c1 10 20 0;c1 30 40 7;c1 50 60 -4;c2 0 50 2;" || return 1
   assert_eq "ratio -p 0" "$("$BWTK" compare -r -p 0 -B -o - "$d/a.bw" "$d/b.bw" 2>"$d/err" | tr '\t\n' ' ;')" \
-    "c1 0 10 3;c1 10 20 1;c2 0 25 inf;" || return 1
-  assert_contains "$d/err" "divided by 0"
+    "c1 0 10 3;c1 10 20 1;" || return 1
+  assert_contains "$d/err" "Skipped 1 interval(s)" || return 1
+  write_bg "$d/n.bg" "c1 20 30 -2"
+  make_bw "$d/n.bw" "$d/cs" "$d/n.bg" || return 1
+  "$BWTK" compare -z -o "$d/n2.bw" "$d/n.bw" "$d/b.bw" 2>"$d/err" || return 1
+  assert_contains "$d/err" "Skipped 1 interval(s)" || return 1
+  assert_eq "header mean" "$("$BWTK" info -i "$d/n2.bw" | awk '$1=="mean"{print $2}')" "-0.785805"
 }
 
 test_trim_floor_T() {
@@ -1557,6 +1562,35 @@ test_bg2bw_unsorted_U() {
   "$BWTK" bg2bw -U -g "$d/cs" -i "$d/ov.bg" -o "$d/ov.bw" 2>"$d/err" && return 1
   assert_contains "$d/err" "overlapping ranges (c1:0-10 and c1:5-15)" || return 1
   [ ! -e "$d/ov.bw" ]
+}
+
+test_regions_float_cutoff() {
+  local d="$1"
+  write_chromsizes "$d/cs" "c1 100"
+  write_bg "$d/in.bg" "c1 0 10 0.7" "c1 10 20 0.2"
+  make_bw "$d/in.bw" "$d/cs" "$d/in.bg" || return 1
+  assert_eq "-c 0.7" "$("$BWTK" regions -c 0.7 -i "$d/in.bw" -o - 2>/dev/null | cut -f1-3 | tr '\t\n' ' ;')" "c1 0 10;" || return 1
+  assert_eq "-c 0.7 -v" "$("$BWTK" regions -v -c 0.7 -i "$d/in.bw" -o - 2>/dev/null | cut -f1-3 | tr '\t\n' ' ;')" "c1 10 20;"
+}
+
+test_trim_keeps_nan() {
+  local d="$1"
+  write_chromsizes "$d/cs" "c1 100"
+  write_bg "$d/in.bg" "c1 0 10 -2" "c1 10 20 1000" "c1 20 30 0"
+  make_bw "$d/in.bw" "$d/cs" "$d/in.bg" || return 1
+  assert_eq "-l -t -T" "$("$BWTK" adjust -l -t 2 -T -1 -B -i "$d/in.bw" -o - 2>/dev/null | tr '\t\n' ' ;')" \
+    "c1 0 10 nan;c1 10 20 2;c1 20 30 -1;"
+}
+
+test_cor_constant_input_warns() {
+  local d="$1"
+  write_chromsizes "$d/cs" "c1 40"
+  write_bg "$d/x.bg" "c1 0 10 1" "c1 10 20 2" "c1 20 30 3" "c1 30 40 4"
+  write_bg "$d/k.bg" "c1 0 40 5"
+  make_bw "$d/x.bw" "$d/cs" "$d/x.bg" && make_bw "$d/k.bw" "$d/cs" "$d/k.bg" || return 1
+  "$BWTK" cor -w 10 -o "$d/c.tsv" "$d/x.bw" "$d/k.bw" 2>"$d/err" || return 1
+  assert_contains "$d/err" "k.bw' has the same mean in every bin" || return 1
+  assert_eq "nan" "$(tsv_field "$d/c.tsv" 2 3)" "nan"
 }
 
 # ---------------------------------------------------------------------------
@@ -1688,6 +1722,9 @@ for t in \
   info_header_stats \
   bg2bw_chrom_order_differs_from_sizes \
   bg2bw_unsorted_U \
+  regions_float_cutoff \
+  trim_keeps_nan \
+  cor_constant_input_warns \
 ; do
   run_test "$t"
 done

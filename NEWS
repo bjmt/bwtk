@@ -53,7 +53,9 @@ CHANGES IN DEVELOPMENT VERSION
 * New `compare` subcommand for the log2 ratio (default), ratio (`-r`) or
   difference (`-d`) of two bigWigs, e.g. treatment vs input. Ratios use a
   pseudocount (`-p`, 1 by default), and positions missing from one input
-  are skipped unless `-z` is used to treat them as 0.
+  are skipped unless `-z` is used to treat them as 0. Results that aren't
+  finite (dividing by 0, or the log2 of a ratio <= 0) are skipped with a
+  warning.
 
 * New `regions` subcommand, which writes the regions with scores of at
   least a cutoff (`-c`, or below it with `-v`) as a BED file. Nearby regions
@@ -75,6 +77,9 @@ CHANGES IN DEVELOPMENT VERSION
 * New `-T` option for `bg2bw`, `adjust`, `merge` and `compare` to trim
   values below a minimum (e.g. clipping at 0 after subtracting a
   background), to go with `-t`.
+
+* Fixed `-t` replacing NaN values (e.g. from `-l` on values <= 0) with the
+  trim value; they now stay NaN.
 
 * New `-U` option for `bg2bw` to read an unsorted bedGraph, which is sorted
   in memory first (about 16 bytes per line).

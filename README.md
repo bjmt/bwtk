@@ -12,7 +12,8 @@ This program is built upon the
 [libBigWig](https://github.com/dpryan79/libBigWig) library to read and write
 bigWigs. bwtk is a fairly lightweight and fast program: creating a new bigWig
 needs around 30 MB of memory even for large files (with the bundled libBigWig),
-and the other subcommands only need a few MBs.
+except for `bg2bw -U`, which keeps the whole bedGraph in memory (about 16 bytes
+per line), and the other subcommands only need a few MBs.
 
 bwtk mostly reimplements some of the existing functionality from the original UCSC tools, with a few additions and improvements:
 

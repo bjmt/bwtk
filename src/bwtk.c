@@ -301,8 +301,9 @@ static inline float apply_transform(transform_t *t, float val) {
         if (!(val > 0.0f)) t->n_bad_log10++;
         val = log10f(val);
     }
-    if (t->use_trim) val = min(t->trim, val);
-    if (t->use_floor) val = max(t->floor, val);
+    // Plain comparisons so NaN stays NaN (min()/max() would replace it with the cutoff).
+    if (t->use_trim && val > t->trim) val = t->trim;
+    if (t->use_floor && val < t->floor) val = t->floor;
     if (t->step != 0.0f) val = roundf(val / t->step) * t->step;
     return val;
 }
@@ -2280,7 +2281,7 @@ static int compare(int argc, char **argv) {
     merge_cursor_t cur[2];
     bool has[2];
     float vals[2];
-    int64_t n_div0 = 0;
+    int64_t n_skipped = 0;
     for (int i = 0; i < cs->n; i++) {
         const uint32_t len = cs->sizes[i];
         for (int j = 0; j < 2; j++) {
@@ -2299,15 +2300,14 @@ static int compare(int argc, char **argv) {
             }
             if (k == 2 || (k == 1 && zero_pad)) {
                 const double a = has[0] ? vals[0] : 0.0, b = has[1] ? vals[1] : 0.0;
-                double v;
-                if (diff) {
-                    v = a - b;
+                double v = diff ? a - b : (a + pseudo) / (b + pseudo);
+                if (!diff && !ratio) v = log2(v);
+                // Dividing by 0 or a log2 of a negative ratio isn't written, since nan/inf would also spoil the header stats.
+                if (isfinite(v)) {
+                    ranges_push(&out, ranges, cs->chroms[i], pos, next, apply_transform(&tf, (float) v));
                 } else {
-                    if (b + pseudo == 0.0) n_div0++;
-                    v = (a + pseudo) / (b + pseudo);
-                    if (!ratio) v = log2(v);
+                    n_skipped++;
                 }
-                ranges_push(&out, ranges, cs->chroms[i], pos, next, apply_transform(&tf, (float) v));
             }
             pos = next;
         }
@@ -2316,8 +2316,8 @@ static int compare(int argc, char **argv) {
     ranges_flush(&out, ranges);
 
     if (output_close(&out)) return EXIT_FAILURE;
-    if (n_div0) {
-        fprintf(stderr, "[W::compare] %"PRId64" interval(s) were divided by 0 (consider a pseudocount with -p)\n", n_div0);
+    if (n_skipped) {
+        fprintf(stderr, "[W::compare] Skipped %"PRId64" interval(s) without a finite result (division by 0 or log2 of a ratio <= 0, see -p)\n", n_skipped);
     }
     transform_report(&tf, "compare");
     ranges_free(ranges);
@@ -2425,6 +2425,8 @@ static int regions(int argc, char **argv) {
     FILE *fout = open_text_output(outfn, "regions");
     if (fout == NULL) return EXIT_FAILURE;
     ctx.fout = fout;
+    // Scores are floats, so compare against the float cutoff (e.g. 0.7f is below the double 0.7).
+    const float cut = (float) cutoff;
     for (int64_t i = 0; i < bw->cl->nKeys; i++) {
         ctx.chrom = bw->cl->chrom[i];
         bwOverlapIterator_t *it = bwOverlappingIntervalsIterator(bw, ctx.chrom, 0, bw->cl->len[i], BW_ITERATOR_CHUNKS);
@@ -2433,7 +2435,7 @@ static int regions(int argc, char **argv) {
             for (uint32_t h = 0; h < it->intervals->l; h++) {
                 const float v = it->intervals->value[h];
                 const uint32_t s = it->intervals->start[h], e = it->intervals->end[h];
-                if (isnan(v) || (ctx.invert ? !(v < cutoff) : !(v >= cutoff))) continue;
+                if (isnan(v) || (ctx.invert ? !(v < cut) : !(v >= cut))) continue;
                 if (ctx.open && s - ctx.end <= ctx.gap) {
                     ctx.end = max(ctx.end, e);
                     ctx.best = ctx.invert ? min(ctx.best, v) : max(ctx.best, v);
@@ -2476,7 +2478,7 @@ static void help_cor(void) {
         "    -w    Compare the mean scores of bins of this size (bp) [10000]\n"
         "    -b    Compare the mean scores of the ranges in a BED file instead ('-' for stdin)\n"
         "    -s    Use Spearman's rank correlation (default: Pearson's)\n"
-        "    -n    Skip bins without signal in every input (default: no signal is 0)\n"
+        "    -n    Skip bins without signal in any input, and average over covered bases only\n"
         "    -h    Print this message and exit\n"
         "Only chromosomes in every input are used; bins with a nan mean in any input are skipped.\n"
         , BWTK_VERSION, BWTK_YEAR
@@ -2662,6 +2664,14 @@ static int cor(int argc, char **argv) {
         for (int i = 0; i < n_bw; i++) rank_in_place(v[i], n_keep);
     }
 
+    for (int i = 0; i < n_bw; i++) {
+        size_t j = 1;
+        while (j < n_keep && v[i][j] == v[i][0]) j++;
+        if (j == n_keep) {
+            fprintf(stderr, "[W::cor] '%s' has the same %s in every %s, so its correlations are nan\n",
+                    argv[optind + i], spearman ? "rank" : "mean", bed ? "range" : "bin");
+        }
+    }
     FILE *fout = open_text_output(outfn, "cor");
     if (fout == NULL) return EXIT_FAILURE;
     for (int i = 0; i < n_bw; i++) fprintf(fout, "\t%s", argv[optind + i]);
