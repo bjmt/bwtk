@@ -10,23 +10,24 @@ only being able to work with genomes that don't contain any individual
 chromosome larger than the size limit of `uint32_t` (around 4.2 billion).
 This program is built upon the
 [libBigWig](https://github.com/dpryan79/libBigWig) library to read and write
-bigWigs. bwtk is a fairly lightweight and fast program: creating a new bigWig
-needs around 30 MB of memory even for large files (with the bundled libBigWig),
-except for `bg2bw -U`, which keeps the whole bedGraph in memory (about 16 bytes
-per line), and the other subcommands only need a few MBs.
+bigWigs, and comes with an optimized copy of it (see Installation). bwtk is
+fairly lightweight: creating a bigWig needs around 30 MB of memory even for
+large files (with the bundled libBigWig), and the other subcommands only need
+a few MBs. (The exception is `bg2bw -U`, which keeps the
+whole bedGraph in memory, about 16 bytes per line.)
 
 bwtk mostly reimplements some of the existing functionality from the original UCSC tools, with a few additions and improvements:
 
 - bedGraph files can be gzipped when converting to bigWig
 - Multiple bigWigs can be averaged/summed/min'd/max'd together, and two can be compared (log2 ratio, ratio or difference)
-- Retrieval of single-base resolution data from BED ranges
+- Retrieval of single-base resolution (or binned) data from BED ranges
 - Subsetting of bigWigs
 - Value operations such as addition, multiplication, log10 transformation
 - Binning of bigWig values and collapsing of any resulting sequential ranges with identical values, leading to substantially smaller file sizes depending on the bin step value
 
 ## Installation
 
-bwtk has two dependencies: [Zlib](http://zlib.net) and [libBigWig](https://github.com/dpryan79/libBigWig). There are two way to properly link these into bwtk: build pre-bundled versions of the dependencies (in `libs/`) and statically link them into bwtk during compilation, or dynamically link bwtk with system-wide versions of the dependencies.
+bwtk has two dependencies: [Zlib](http://zlib.net) and [libBigWig](https://github.com/dpryan79/libBigWig). There are two ways to link these into bwtk: build pre-bundled versions of the dependencies (in `libs/`) and statically link them into bwtk during compilation, or dynamically link bwtk with system-wide versions of the dependencies.
 
 ```sh
 # Install by statically linking the pre-bundled dependencies (these are
@@ -38,7 +39,7 @@ make install  # PREFIX=/usr/local by default, DESTDIR is also supported
 make z_dyn=1 bw_dyn=1 release
 ```
 
-Please note that the pre-bundled libBigWig comes with curl functionality disabled. If you need to be able to run bwtk on remote files, please link your own version of libBigWig dynamically. The pre-bundled libBigWig is also patched to be faster (it compresses and decompresses with [libdeflate](https://github.com/ebiggers/libdeflate), also in `libs/`, and caches recently decompressed blocks), so bwtk will be a few times slower with a system libBigWig.
+The pre-bundled libBigWig is an optimized version of libBigWig 0.4.11: it compresses and decompresses with [libdeflate](https://github.com/ebiggers/libdeflate) (also in `libs/`), caches recently decompressed blocks, builds the zoom levels while writing, and uses much less memory, so bwtk will be a few times slower with a system libBigWig. Please note however that it comes with curl functionality disabled. If you need to be able to run bwtk on remote files, please link your own version of libBigWig dynamically.
 
 ## Quick start
 
@@ -98,8 +99,8 @@ name	size	covered	sum	mean0	mean	min	max
 3	23459830	22963063	2.96944e+07	1.26576	1.29314	0.006472	40.5665
 4	18585056	18154827	2.34319e+07	1.26079	1.29067	0.006472	40.7154
 5	26975502	26081099	3.45877e+07	1.28219	1.32616	0.006472	42.9223
-Mt	366924	0	0	0	0	0	0
-Pt	154478	0	0	0	0	0	0
+Mt	366924	0	0	nan	nan	nan	nan
+Pt	154478	0	0	nan	nan	nan	nan
 ```
 
 From these results, we can make a couple of guesses: the background signal is likely around 1, and the values in peak regions range from 1 to 40. We can first try using a very rough binning, such as rounding to the nearest integer:
@@ -112,7 +113,7 @@ $ du -h atac*
 8.7M    atac.s1.bw
 ```
 
-As you can see, this give us an impressive 37X size reduction over the original bigWig! However, rounding to the nearest integer may not be giving us sufficient resolution. Before we check how it looks in a genome browser, we can try a couple of smaller bin sizes:
+As you can see, this gives us an impressive 37X size reduction over the original bigWig! However, rounding to the nearest integer may not be giving us sufficient resolution. Before we check how it looks in a genome browser, we can try a couple of smaller bin sizes:
 
 ```sh
 $ bwtk adjust -i atac.bw -s 0.5 -o atac.s05.bw
@@ -120,9 +121,9 @@ $ bwtk adjust -i atac.bw -s 0.1 -o atac.s01.bw
 $ du -h atac*
 382M    atac.bedGraph.gz
 328M    atac.bw
-59M     atac_s01.bw
-14M     atac_s05.bw
-8.7M    atac_s1.bw
+59M     atac.s01.bw
+14M     atac.s05.bw
+8.7M    atac.s1.bw
 ```
 
 Obviously, using smaller bin sizes gives us larger bigWigs. Still, we get an over 5X size reduction for our smallest bin size. But let's compare:
